@@ -57,6 +57,8 @@ pub struct Outline {
     pub sel: Option<usize>,
     /// Bumped when the headings change.
     pub generation: u64,
+    /// Shown in the panel header: the document's name.
+    pub title: String,
     rail: Option<Rect>,
     panel: Option<Rect>,
     rail_drawn: Option<Drawn>,
@@ -96,6 +98,7 @@ impl Outline {
             hover: false,
             sel: None,
             generation: 0,
+            title: String::new(),
             rail: None,
             panel: None,
             rail_drawn: None,
@@ -257,6 +260,8 @@ impl Outline {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// The panel: a header (chevron, document name, heading count) over the
+    /// headings, with a guide line on the left marking the current section.
     fn draw_panel(
         &mut self,
         out: &mut Vec<u8>,
@@ -268,36 +273,60 @@ impl Outline {
         geom: Geom,
     ) {
         let b = geom.base;
-        let size = (b * 0.8).round();
-        let row_h = (size * 1.8).round();
-        let pad = (b * 0.45).round();
-        let indent = (b * 0.9).round();
-        let top = entries
-            .iter()
-            .map(|&i| headings[i].level)
-            .min()
-            .unwrap_or(1);
+        let size = (b * 0.78).round();
+        let row_h = (size * 2.05).round();
+        let pad = (b * 0.4).round();
+        let r = (b * 0.5).round();
+        // Room around the panel for its shadow.
+        let m = (b * 0.5).round();
+        let chev = size * 0.3;
+        let title_x = (pad * 1.2 + chev * 2.0 + pad * 0.6).round();
+        let guide_x = title_x;
+        let text_x = (guide_x + pad * 0.9).round();
+        let indent = (pad * 0.9).round();
+        let levels: Vec<u8> = entries.iter().map(|&i| headings[i].level).collect();
+        let top = levels.iter().copied().min().unwrap_or(1);
+        // A lone top-level heading is the document's title: it sits with the
+        // sections rather than above them.
+        let top = match levels.iter().filter(|&&l| l == top).count() {
+            1 => levels
+                .iter()
+                .copied()
+                .filter(|&l| l > top)
+                .min()
+                .unwrap_or(top),
+            _ => top,
+        };
         let max_w = (geom.width as f32 * 0.5).min(b * 22.0).max(b * 8.0);
         let labels: Vec<_> = entries
             .iter()
             .map(|&i| {
-                let depth = (headings[i].level - top) as f32;
-                let room = max_w - 2.0 * pad - pad - depth * indent;
-                let weight = if headings[i].level == top {
-                    Weight::MEDIUM
-                } else {
-                    Weight::NORMAL
-                };
-                let buf = layout::label(fonts, &headings[i].text, size, weight, room);
+                let depth = headings[i].level.saturating_sub(top) as f32;
+                let room = max_w - text_x - pad - depth * indent;
+                let buf = layout::label(fonts, &headings[i].text, size, Weight::NORMAL, room);
                 (depth, buf)
             })
             .collect();
+        let count = layout::label(
+            fonts,
+            &entries.len().to_string(),
+            size,
+            Weight::NORMAL,
+            max_w,
+        );
+        let count_w = layout::buf_width(&count);
+        let title_room = max_w - title_x - count_w - pad * 2.5;
+        let title = layout::label(fonts, &self.title, size, Weight::NORMAL, title_room);
         let text_w = labels
             .iter()
-            .map(|(d, buf)| d * indent + layout::buf_width(buf))
+            .map(|(d, buf)| text_x + d * indent + layout::buf_width(buf) + pad * 1.5)
+            .chain([title_x + layout::buf_width(&title) + count_w + pad * 2.5])
             .fold(0.0, f32::max);
-        let w = (text_w + 3.0 * pad).clamp(b * 8.0, max_w).round();
-        let fit = (((geom.area_h as f32 * 0.85) - 2.0 * pad) / row_h)
+        let w = text_w.clamp(b * 8.0, max_w).round();
+        let head_h = row_h;
+        let list_top = (pad * 0.5 + head_h + pad * 0.4).round();
+        let chrome = list_top + pad * 0.6;
+        let fit = ((geom.area_h as f32 * 0.85 - chrome) / row_h)
             .floor()
             .max(1.0) as usize;
         let visible = entries.len().min(fit);
@@ -305,19 +334,19 @@ impl Outline {
         let first = focus
             .saturating_sub(visible / 2)
             .min(entries.len() - visible);
-        let h = visible as f32 * row_h + 2.0 * pad;
+        let h = (chrome + visible as f32 * row_h).round();
         let right = geom.width as f32 - (b * 0.4).round();
-        let x = (right - w).max(0.0).round();
+        let x = (right - w).max(m).round();
         let mid = self
             .rail
             .map_or(geom.area_h as f32 / 2.0, |r| r.y + r.h / 2.0);
         let y = (mid - h / 2.0)
-            .clamp(b * 0.4, (geom.area_h as f32 - h - b * 0.4).max(0.0))
+            .clamp(m, (geom.area_h as f32 - h - m).max(m))
             .round();
         self.panel = Some(Rect { x, y, w, h });
         self.rows = (first..first + visible)
             .map(|e| {
-                let ry = y + pad + (e - first) as f32 * row_h;
+                let ry = y + list_top + (e - first) as f32 * row_h;
                 (
                     e,
                     Rect {
@@ -337,30 +366,108 @@ impl Outline {
             geom,
         };
         if self.panel_drawn.as_ref() != Some(&drawn) {
-            let mut c = Canvas::new(w as u32, h as u32, 0, None);
-            let r = (b * 0.45).round();
-            c.round_rect(0.0, 0.0, w, h, r, rgba(theme.fg, 0.16));
-            c.round_rect(1.0, 1.0, w - 2.0, h - 2.0, r - 1.0, rgba(theme.page, 1.0));
+            let (cw, ch) = (w + 2.0 * m, h + 2.0 * m);
+            let mut c = Canvas::new(cw as u32, ch as u32, 0, None);
+            let dark = crate::canvas::luma(theme.page) < 0.5;
+            let shadow = if dark { 0.05 } else { 0.025 };
+            for i in (1..=m as i32).rev() {
+                let s = i as f32;
+                c.round_rect(
+                    m - s,
+                    m - s + s * 0.4,
+                    w + 2.0 * s,
+                    h + 2.0 * s,
+                    r + s,
+                    [0, 0, 0, (shadow * 255.0) as u8],
+                );
+            }
+            c.round_rect(m, m, w, h, r, rgba(theme.fg, 0.12));
+            c.round_rect(
+                m + 1.0,
+                m + 1.0,
+                w - 2.0,
+                h - 2.0,
+                r - 1.0,
+                rgba(theme.page, 1.0),
+            );
+            let (ox, oy) = (m, m);
+            let hy = oy + pad * 0.5;
+            c.round_rect(
+                ox + pad * 0.5,
+                hy,
+                w - pad,
+                head_h,
+                r * 0.6,
+                rgba(theme.fg, 0.07),
+            );
+            let (cx, cy) = (ox + pad * 1.2 + chev, hy + head_h / 2.0);
+            let ct = (b * 0.07).max(1.2);
+            let chev_c = rgba(theme.muted, 1.0);
+            c.line(
+                cx - chev,
+                cy - chev * 0.45,
+                cx,
+                cy + chev * 0.45,
+                ct,
+                chev_c,
+            );
+            c.line(
+                cx,
+                cy + chev * 0.45,
+                cx + chev,
+                cy - chev * 0.45,
+                ct,
+                chev_c,
+            );
+            let ty = |buf| hy + ((head_h - layout::buf_height(buf)) / 2.0).round();
+            layout::draw_text(
+                fonts,
+                &mut c,
+                ox + title_x,
+                ty(&title),
+                &title,
+                theme.heading,
+            );
+            let count_x = ox + w - pad * 1.2 - count_w;
+            layout::draw_text(fonts, &mut c, count_x, ty(&count), &count, theme.muted);
+            let ly = oy + list_top;
+            let gx = ox + guide_x;
+            c.fill_rect(gx, ly, 1.0, visible as f32 * row_h, rgba(theme.fg, 0.14));
             for (k, (depth, buf)) in labels[first..first + visible].iter().enumerate() {
                 let e = first + k;
-                let ry = pad + k as f32 * row_h;
+                let ry = ly + k as f32 * row_h;
                 if Some(e) == self.sel {
-                    let hl = rgba(theme.fg, 0.08);
-                    c.round_rect(pad * 0.5, ry, w - pad, row_h, r * 0.6, hl);
+                    let hx = gx + pad * 0.4;
+                    let hl = rgba(theme.fg, 0.07);
+                    c.round_rect(
+                        hx,
+                        ry + 2.0,
+                        ox + w - pad * 0.5 - hx,
+                        row_h - 4.0,
+                        r * 0.5,
+                        hl,
+                    );
                 }
                 let color = if e == current {
+                    c.fill_rect(
+                        gx - 0.5,
+                        ry + row_h * 0.22,
+                        2.0,
+                        row_h * 0.56,
+                        rgba(theme.heading, 0.9),
+                    );
                     theme.heading
                 } else {
                     theme.muted
                 };
                 let ty = ry + ((row_h - layout::buf_height(buf)) / 2.0).round();
-                layout::draw_text(fonts, &mut c, pad * 1.5 + depth * indent, ty, buf, color);
+                layout::draw_text(fonts, &mut c, ox + text_x + depth * indent, ty, buf, color);
             }
-            kitty::transmit(out, self.panel_id, w as u32, h as u32, &c.data);
+            kitty::transmit(out, self.panel_id, cw as u32, ch as u32, &c.data);
             self.panel_drawn = Some(drawn);
             self.panel_at = None;
         }
-        let at = (x as u32, y as u32);
+        let at = ((x - m) as u32, (y - m) as u32);
         if self.panel_at != Some(at) {
             kitty::overlay(out, self.panel_id, at.0, at.1, geom.cell);
             self.panel_at = Some(at);

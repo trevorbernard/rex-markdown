@@ -276,6 +276,7 @@ impl Viewer {
         self.layout
             .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
         self.outline.generation += 1;
+        self.outline.title = self.name();
         self.outline.sel = None;
         self.scroll = (frac * self.max_scroll()).round();
         self.dirty = true;
