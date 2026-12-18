@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(250);
 const FRAME: Duration = Duration::from_millis(16);
 /// How long the first paint waits for code highlighters.
 const WARM_WAIT: Duration = Duration::from_millis(40);
+/// When to ask again for terminal colours that weren't answered at startup.
+const COLOR_RETRIES: [Duration; 2] = [Duration::from_millis(1500), Duration::from_millis(4000)];
 /// How long the pane size must hold still before the page is laid out again.
 const SETTLE: Duration = Duration::from_millis(60);
 
@@ -89,6 +91,12 @@ struct Viewer {
     watch: Watch,
     /// Readable once the highlighters being built in the background are ready.
     warming: Option<UnixStream>,
+    config: Config,
+    /// The terminal's foreground and background, as far as it has answered.
+    term_colors: (Option<crate::canvas::Rgb>, Option<crate::canvas::Rgb>),
+    /// When to ask again for colours a new pane didn't answer at startup
+    /// (Rex answers once the pane is attached).
+    ask_colors: Vec<Instant>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -174,6 +182,14 @@ pub fn run(opts: Opts) -> io::Result<()> {
         changes: Changes::default(),
         watch: Watch::new(),
         warming,
+        term_colors: (replies.fg, replies.bg),
+        ask_colors: if replies.bg.is_none() {
+            let now = Instant::now();
+            COLOR_RETRIES.iter().map(|d| now + *d).rev().collect()
+        } else {
+            Vec::new()
+        },
+        config,
     };
     v.rewatch();
     if let Some((c, _)) = &v.control {
@@ -926,6 +942,22 @@ impl Viewer {
             }
             // The terminal dropped a tile (Rex frees image data on ED, for one):
             // forget it so the next frame uploads it again.
+            Key::Color(code, c) => {
+                if code == 10 {
+                    self.term_colors.0 = Some(c);
+                } else {
+                    self.term_colors.1 = Some(c);
+                    self.ask_colors.clear();
+                }
+                let (fg, bg) = self.term_colors;
+                let theme = self.config.theme(fg, bg);
+                if (theme.fg, theme.bg, theme.code_fg)
+                    != (self.theme.fg, self.theme.bg, self.theme.code_fg)
+                {
+                    self.theme = theme;
+                    self.relayout();
+                }
+            }
             Key::ImageGone(id) if self.outline.lost(id) => {}
             Key::ImageGone(id) => {
                 if let Some(t) = self
@@ -962,8 +994,9 @@ impl Viewer {
                 Duration::ZERO
             } else {
                 let poll = if self.reveal.is_some() { FRAME } else { POLL };
-                self.relayout_at.map_or(poll, |t| {
-                    t.saturating_duration_since(Instant::now()).min(poll)
+                let next = [self.relayout_at, self.ask_colors.last().copied()];
+                next.into_iter().flatten().fold(poll, |d, t| {
+                    d.min(t.saturating_duration_since(Instant::now()))
                 })
             };
             let warming = self.warming.as_ref().map(|w| w.as_fd());
@@ -974,6 +1007,11 @@ impl Viewer {
             if ready[1] {
                 self.warming = None;
                 self.relayout();
+            }
+            if self.ask_colors.last().is_some_and(|t| *t <= Instant::now()) {
+                self.ask_colors.pop();
+                let _ = self.tty.file.write_all(b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\");
+                let _ = self.tty.file.flush();
             }
             if let Some(r) = &self.reveal {
                 if r.done(Instant::now()) {

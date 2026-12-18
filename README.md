@@ -153,10 +153,12 @@ A transparent background turns opaque on its own when the theme and the
 terminal disagree (a light theme on a dark terminal, or the reverse), so text
 stays readable.
 
-`claude-light` (ivory and ink) and `claude-dark` (warm charcoal) follow Claude
-Docs and draw their own page (`background = theme`) unless told otherwise. They
-also set Literata headings at regular weight and `density = 0.8`,
-unless the config sets `heading_font`, `heading_weight` or `density` itself.
+`claude-dark` is Claude Code's dark theme: your terminal's background and text,
+with Claude Code's grey, blue (also for inline code) and orange. `claude-light`
+follows Claude Docs (ivory and ink) and draws its own page (`background =
+theme`) unless told otherwise. Both set Literata headings at regular weight and
+`density = 0.8`, unless the config sets `heading_font`, `heading_weight` or
+`density` itself.
 
 `theme = terminal` derives every colour from the terminal's own foreground and
 background instead, so the page matches any terminal theme, light or dark.

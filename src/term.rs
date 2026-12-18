@@ -222,6 +222,8 @@ pub enum Key {
     Move(u16, u16),
     /// The terminal no longer has kitty image `id` (an error reply to a placement).
     ImageGone(u32),
+    /// A late answer to a colour query: OSC 10 (foreground) or 11 (background).
+    Color(u8, Rgb),
 }
 
 /// Puts `text` on the clipboard of the machine showing the terminal (OSC 52).
@@ -275,6 +277,18 @@ fn graphics_error(s: &[u8]) -> Option<Key> {
     id.parse().ok().map(Key::ImageGone)
 }
 
+/// `ESC ] 10;rgb:… ST` or `ESC ] 11;rgb:… ST`.
+fn color_reply(s: &[u8]) -> Option<Key> {
+    let body = std::str::from_utf8(s.strip_prefix(b"\x1b]")?).ok()?;
+    let (code, rest) = body.split_once(';')?;
+    let code = match code {
+        "10" => 10,
+        "11" => 11,
+        _ => return None,
+    };
+    parse_rgb(rest).map(|c| Key::Color(code, c))
+}
+
 fn utf8_len(b: u8) -> usize {
     match b {
         0xf0..=0xff => 4,
@@ -303,7 +317,8 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
             let end = s.windows(2).position(|w| w == b"\x1b\\").map(|p| p + 2);
             let bel = s.iter().position(|b| *b == 7).map(|p| p + 1);
             let used = end.or(bel)?;
-            return Some((graphics_error(&s[..used]), used));
+            let s = &s[..used];
+            return Some((graphics_error(s).or_else(|| color_reply(s)), used));
         }
         _ => return Some((Some(Key::Esc), 1)),
     }
@@ -360,6 +375,11 @@ mod tests {
 
         let mut b = b"\x1b_Gi=5;OK\x1b\\\x1b_Gi=99,p=1;ENOENT: image not found\x1b\\".to_vec();
         assert_eq!(parse_keys(&mut b), vec![Key::ImageGone(99)]);
+        let mut b = b"\x1b]11;rgb:2424/2727/3a3a\x1b\\\x1b]10;rgb:ff/ff/ff\x07".to_vec();
+        assert_eq!(
+            parse_keys(&mut b),
+            vec![Key::Color(11, [0x24, 0x27, 0x3a]), Key::Color(10, [255; 3])]
+        );
     }
 
     #[test]

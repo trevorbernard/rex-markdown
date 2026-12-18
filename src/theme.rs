@@ -75,6 +75,10 @@ struct Palette {
     /// Drawn on its own page by default: its look depends on it, and not
     /// every terminal reports its background to detect a clash with.
     opaque: bool,
+    /// Body text is the terminal's foreground, as in Claude Code.
+    terminal_text: bool,
+    /// Inline code's colour, else the body text's.
+    inline_code: Option<Rgb>,
 }
 
 struct Typography {
@@ -101,6 +105,8 @@ const PALETTES: [Palette; 6] = [
         name: "catppuccin-latte",
         typography: None,
         opaque: false,
+        terminal_text: false,
+        inline_code: None,
         extra: [hex(0x04a5e5), hex(0x7287fd), hex(0xea76cb)],
         base: hex(0xeff1f5),
         text: hex(0x4c4f69),
@@ -119,6 +125,8 @@ const PALETTES: [Palette; 6] = [
         name: "catppuccin-frappe",
         typography: None,
         opaque: false,
+        terminal_text: false,
+        inline_code: None,
         extra: [hex(0x99d1db), hex(0xbabbf1), hex(0xf4b8e4)],
         base: hex(0x303446),
         text: hex(0xc6d0f5),
@@ -137,6 +145,8 @@ const PALETTES: [Palette; 6] = [
         name: "catppuccin-macchiato",
         typography: None,
         opaque: false,
+        terminal_text: false,
+        inline_code: None,
         extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
         base: hex(0x24273a),
         text: hex(0xcad3f5),
@@ -155,6 +165,8 @@ const PALETTES: [Palette; 6] = [
         name: "catppuccin-mocha",
         typography: None,
         opaque: false,
+        terminal_text: false,
+        inline_code: None,
         extra: [hex(0x89dceb), hex(0xb4befe), hex(0xf5c2e7)],
         base: hex(0x1e1e2e),
         text: hex(0xcdd6f4),
@@ -174,6 +186,8 @@ const PALETTES: [Palette; 6] = [
         name: "claude-light",
         typography: Some(CLAUDE_TYPE),
         opaque: true,
+        terminal_text: false,
+        inline_code: None,
         extra: [hex(0x04a5e5), hex(0x7287fd), hex(0xea76cb)],
         base: hex(0xfaf9f5),
         text: hex(0x141413),
@@ -188,23 +202,29 @@ const PALETTES: [Palette; 6] = [
             hex(0xd20f39),
         ],
     },
-    // Claude's warm charcoal and ivory, with Macchiato's accents.
+    // Claude Code's dark theme, as it draws (rex capture): the terminal's
+    // foreground (white when unknown), secondary text, suggestion blue (also
+    // inline code), Claude orange; success, auto-accept, warning and error;
+    // plan-mode teal, permission blue, bash pink. Like Claude Code it draws on
+    // the terminal's background.
     Palette {
         name: "claude-dark",
         typography: Some(CLAUDE_TYPE),
-        opaque: true,
-        extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
-        base: hex(0x262624),
-        text: hex(0xece9e1),
-        muted: hex(0x9a988f),
-        link: hex(0x8aadf4),
-        code: hex(0xf5a97f),
+        opaque: false,
+        terminal_text: true,
+        inline_code: Some(hex(0xb1b9f9)),
+        extra: [hex(0x48968c), hex(0x93a5ff), hex(0xfd5db1)],
+        base: hex(0x262626),
+        text: hex(0xffffff),
+        muted: hex(0xa8a8a8),
+        link: hex(0xb1b9f9),
+        code: hex(0xd77757),
         alerts: [
-            hex(0x8aadf4),
-            hex(0xa6da95),
-            hex(0xc6a0f6),
-            hex(0xeed49f),
-            hex(0xed8796),
+            hex(0xb1b9f9),
+            hex(0x4eba65),
+            hex(0xaf87ff),
+            hex(0xffc107),
+            hex(0xff6b80),
         ],
     },
 ];
@@ -423,10 +443,19 @@ impl Config {
             "transparent" | "none" if !clashes => None,
             _ => Some(page),
         };
+        // Terminals that report only their background (Rex): a palette's
+        // base implies its text colour.
+        let term_fg = term_fg.or_else(|| {
+            let bg = term_bg?;
+            PALETTES.iter().find(|p| p.base == bg).map(|p| p.text)
+        });
         let fg = self
             .rgb("foreground")
-            .or(pal.map(|p| p.text))
-            .or(term_fg)
+            .or(match pal {
+                Some(p) if p.terminal_text => term_fg.or(Some(p.text)),
+                Some(p) => Some(p.text),
+                None => term_fg,
+            })
             .unwrap_or(DEFAULT_FG);
         let dark = luma(page) < 0.5;
         let alerts = pal.map_or(TERMINAL_ALERTS, |p| p.alerts);
@@ -445,7 +474,10 @@ impl Config {
                 [0x09, 0x69, 0xda]
             }),
             // Inline code reads as text on a chip; `code` gives it its own colour.
-            code_fg: self.rgb("code").unwrap_or(fg),
+            code_fg: self
+                .rgb("code")
+                .or(pal.and_then(|p| p.inline_code))
+                .unwrap_or(fg),
             alerts,
             syntax: match pal {
                 Some(p) => {
@@ -530,6 +562,25 @@ mod tests {
         let c = Config::parse("theme = claude-dark\nheading_font = Inter\ndensity = 1");
         assert_eq!((c.heading_font.as_deref(), c.density), (Some("Inter"), 1.0));
         assert_eq!(Config::parse("").heading_font, None);
+    }
+
+    #[test]
+    fn claude_dark_follows_the_terminal() {
+        let c = Config::parse("theme = claude-dark");
+        let t = c.theme(None, None);
+        assert_eq!((t.fg, t.code_fg), ([255; 3], [0xb1, 0xb9, 0xf9]));
+        // Rex reports only its background; Macchiato's base implies its text.
+        let t = c.theme(None, Some([0x24, 0x27, 0x3a]));
+        assert_eq!(t.fg, [0xca, 0xd3, 0xf5]);
+        assert_eq!(t.bg, None);
+        let t = c.theme(Some([1, 2, 3]), None);
+        assert_eq!(t.fg, [1, 2, 3]);
+        assert_eq!(
+            Config::parse("theme = mocha")
+                .theme(Some([1, 2, 3]), None)
+                .fg[0],
+            0xcd
+        );
     }
 
     #[test]
