@@ -56,6 +56,8 @@ pub struct Theme {
     pub chars: f32,
     /// The text column fills the pane.
     pub full: bool,
+    /// Weight of H1–H3 (100–900); H4–H6 are never lighter than semibold.
+    pub heading_weight: u16,
 }
 
 struct Palette {
@@ -166,6 +168,8 @@ fn palette(name: &str) -> Option<&'static Palette> {
 pub struct Config {
     pub font: Option<String>,
     pub mono_font: Option<String>,
+    pub heading_font: Option<String>,
+    pub heading_weight: u16,
     pub scale: f32,
     pub density: f32,
     /// `width = full | fixed | N` (characters); full by default.
@@ -214,6 +218,24 @@ pub fn parse_color(s: &str) -> Option<Rgba> {
     ])
 }
 
+/// A font weight: a CSS name or a number from 100 to 900.
+fn weight(s: &str) -> Option<u16> {
+    Some(
+        match s.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+            "thin" => 100,
+            "extralight" => 200,
+            "light" => 300,
+            "regular" | "normal" => 400,
+            "medium" => 500,
+            "semibold" => 600,
+            "bold" => 700,
+            "extrabold" => 800,
+            "black" => 900,
+            n => n.parse().ok().filter(|w| (100..=900).contains(w))?,
+        },
+    )
+}
+
 fn config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("REX_MARKDOWN_CONFIG") {
         return Some(PathBuf::from(p));
@@ -231,6 +253,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn fonts(&self) -> crate::layout::Fonts {
+        crate::layout::Fonts::load(
+            self.font.as_deref(),
+            self.mono_font.as_deref(),
+            self.heading_font.as_deref(),
+        )
+    }
+
     pub fn load() -> Self {
         let text = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -260,6 +290,10 @@ impl Config {
         Config {
             font: get("font").filter(|s| !s.is_empty()),
             mono_font: get("mono_font").filter(|s| !s.is_empty()),
+            heading_font: get("heading_font").filter(|s| !s.is_empty()),
+            heading_weight: get("heading_weight")
+                .and_then(|w| weight(&w))
+                .unwrap_or(600),
             scale: get("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             density: get("density")
                 .and_then(|s| s.parse::<f32>().ok())
@@ -336,11 +370,8 @@ impl Config {
             } else {
                 [0x09, 0x69, 0xda]
             }),
-            code_fg: self.rgb("code").or(pal.map(|p| p.code)).unwrap_or(if dark {
-                [0xff, 0x9e, 0x80]
-            } else {
-                [0xb3, 0x2a, 0x4a]
-            }),
+            // Inline code reads as text on a chip; `code` gives it its own colour.
+            code_fg: self.rgb("code").unwrap_or(fg),
             alerts,
             syntax: match pal {
                 Some(p) => {
@@ -387,6 +418,7 @@ impl Config {
             density: self.density,
             chars: self.chars,
             full: self.full,
+            heading_weight: self.heading_weight,
         }
     }
 }
@@ -409,6 +441,17 @@ mod tests {
         assert_eq!(t.page, hex(0x24273a));
         assert_eq!(t.fg, hex(0xcad3f5));
         assert_eq!(t.alerts[4], hex(0xed8796));
+    }
+
+    #[test]
+    fn heading_weight() {
+        assert_eq!(Config::parse("").heading_weight, 600);
+        assert_eq!(
+            Config::parse("heading_weight = Regular").heading_weight,
+            400
+        );
+        assert_eq!(Config::parse("heading_weight = 300").heading_weight, 300);
+        assert_eq!(Config::parse("heading_weight = heavy").heading_weight, 600);
     }
 
     #[test]

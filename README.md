@@ -134,11 +134,13 @@ foreground = #cad3f5
 heading = #cad3f5
 muted = #939ab7
 link = #8aadf4
-code = #f5a97f              # inline code text
+code = #f5a97f              # inline code text (default: the foreground)
 code_background = #cad3f514 # #rrggbbaa: alpha blends over the background
 rule = #cad3f533
 quote = #cad3f54d
 font = Inter                # body face
+heading_font = Literata     # heading face (default: the body face)
+heading_weight = semibold   # H1–H3: regular, medium, semibold, bold or 100–900
 mono_font = JetBrains Mono
 scale = 1.0                 # text size
 density = 1.0               # spacing: >1 tighter, <1 looser (0.5–2)
@@ -154,7 +156,7 @@ stays readable.
 background instead, so the page matches any terminal theme, light or dark.
 Alerts and removal marks use the theme's blue, green, mauve, yellow and red.
 
-`font` and `mono_font` take any installed family. A family that isn't
+`font`, `heading_font` and `mono_font` take any installed family. A family that isn't
 bundled makes the viewer load the system's fonts, which adds roughly 170 ms
 to startup.
 

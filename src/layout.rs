@@ -23,8 +23,9 @@ pub struct Fonts {
 impl Fonts {
     /// Bundled fonts (Inter, JetBrains Mono, Noto Color Emoji) when
     /// available, else the system's. Naming a family that isn't bundled, or
-    /// `REX_MARKDOWN_SYSTEM_FONTS=1`, adds system fonts.
-    pub fn load(sans: Option<&str>, mono: Option<&str>) -> Self {
+    /// `REX_MARKDOWN_SYSTEM_FONTS=1`, adds system fonts. Headings use
+    /// `heading`, else the body family.
+    pub fn load(sans: Option<&str>, mono: Option<&str>, heading: Option<&str>) -> Self {
         let mut db = fontdb::Database::new();
         let dir = std::env::var_os("REX_MARKDOWN_FONTS")
             .map(PathBuf::from)
@@ -38,7 +39,10 @@ impl Fonts {
             db.faces()
                 .any(|f| f.families.iter().any(|(n, _)| n == name))
         };
-        let missing = [sans, mono].into_iter().flatten().any(|n| !has(&db, n));
+        let missing = [sans, mono, heading]
+            .into_iter()
+            .flatten()
+            .any(|n| !has(&db, n));
         if !bundled || missing || std::env::var_os("REX_MARKDOWN_SYSTEM_FONTS").is_some() {
             db.load_system_fonts();
         }
@@ -48,6 +52,7 @@ impl Fonts {
             ("DejaVu Sans", "DejaVu Sans Mono")
         };
         db.set_sans_serif_family(sans.unwrap_or(def_body));
+        db.set_serif_family(heading.or(sans).unwrap_or(def_body));
         db.set_monospace_family(mono.unwrap_or(def_mono));
         let locale = std::env::var("LANG")
             .ok()
@@ -172,15 +177,23 @@ const CODE_XH: f32 = 0.87;
 /// with a smaller eye are set larger to read at the same size.
 const REF_XH: f32 = 0.546;
 const CODE_LINE: f32 = 1.35;
-// Vertical rhythm, in multiples of the body size. Headings get more space above
-// than below; list items sit closer than paragraphs.
+// Vertical rhythm, in multiples of the body size. A heading sits about three
+// times closer to its section than to the one before; list items sit closer than
+// paragraphs.
 const PARA_GAP: f32 = 0.7;
 const ITEM_GAP: f32 = 0.12;
 const ITEM_BLOCK_GAP: f32 = 0.35;
 const QUOTE_GAP: f32 = 0.6;
-const H12_ABOVE: f32 = 1.5;
-const H3_ABOVE: f32 = 1.15;
+const H12_ABOVE: f32 = 1.7;
+const H3_ABOVE: f32 = 1.3;
+const H1_BELOW: f32 = 0.9;
+const H2_BELOW: f32 = 0.55;
+const H3_BELOW: f32 = 0.4;
+/// Heading sizes, H1..H6, in multiples of the body size.
+const HEADING_SCALE: [f32; 6] = [1.95, 1.45, 1.2, 1.0, 0.9, 0.9];
 const META_CODE: usize = 1;
+/// Padding inside an inline-code chip (U+202F NARROW NO-BREAK SPACE).
+const CHIP_PAD: &str = "\u{202f}";
 const META_LINK: usize = 2;
 /// Code and tables may break out of the measure up to this many times its width.
 const BREAKOUT: f32 = 1.45;
@@ -228,6 +241,8 @@ struct TextStyle {
     line: f32,
     weight: Weight,
     mono: bool,
+    /// Set in the heading family.
+    heading: bool,
     color: Rgb,
     /// Letter spacing in em.
     track: f32,
@@ -284,10 +299,10 @@ impl<'a> Ctx<'a> {
         buf.set_size(w, None);
         buf.set_wrap(Wrap::WordOrGlyph);
         buf.set_tab_width(4);
-        let family = if st.mono {
-            Family::Monospace
-        } else {
-            Family::SansSerif
+        let family = match () {
+            _ if st.mono => Family::Monospace,
+            _ if st.heading => Family::Serif,
+            _ => Family::SansSerif,
         };
         let mut features = FontFeatures::new();
         if st.tnum {
@@ -302,7 +317,8 @@ impl<'a> Ctx<'a> {
         let theme = self.theme;
         let [lr, lg, lb] = theme.link;
         let underline = Color::rgba(lr, lg, lb, 110);
-        let attrs = spans.iter().map(|s| {
+        let mut pieces = Vec::with_capacity(spans.len());
+        for s in spans {
             let mut a = defaults.clone();
             if s.style.bold {
                 a = a.weight(Weight::BOLD);
@@ -331,9 +347,18 @@ impl<'a> Ctx<'a> {
                     .underline_color(underline)
                     .metadata(META_LINK + l);
             }
-            (s.text.as_str(), a)
-        });
-        buf.set_rich_text(attrs, &defaults, Shaping::Advanced, align);
+            if s.style.code {
+                // The chip's padding: narrow no-break spaces inside the span,
+                // so the word spaces either side stay clear of it.
+                let pad = a.clone().family(family).metrics(metrics);
+                pieces.push((CHIP_PAD, pad.clone()));
+                pieces.push((s.text.as_str(), a));
+                pieces.push((CHIP_PAD, pad));
+            } else {
+                pieces.push((s.text.as_str(), a));
+            }
+        }
+        buf.set_rich_text(pieces, &defaults, Shaping::Advanced, align);
         buf.shape_until_scroll(self.fs, false);
         buf
     }
@@ -364,9 +389,9 @@ impl<'a> Ctx<'a> {
             let (ry, rh) = (y + top + lh * 0.12, lh * 0.76);
             if meta == META_CODE {
                 let item = Item::Rect {
-                    x: x + x0 - pad,
+                    x: x + x0,
                     y: ry,
-                    w: x1 - x0 + 2.0 * pad,
+                    w: x1 - x0,
                     h: rh,
                     r: pad * 1.5,
                     color: self.theme.code_bg,
@@ -447,6 +472,7 @@ impl<'a> Ctx<'a> {
             line: self.line(),
             weight: Weight::NORMAL,
             mono: false,
+            heading: false,
             color,
             track: if self.dark { 0.006 } else { 0.0 },
             tnum: false,
@@ -464,10 +490,8 @@ impl<'a> Ctx<'a> {
         for (i, b) in blocks.iter().enumerate() {
             if i > 0 {
                 y += match b {
-                    Block::Heading(l, _) if *l <= 2 => self.sp(H12_ABOVE),
-                    Block::Heading(..) => self.sp(H3_ABOVE),
                     Block::List(..) if gap == self.sp(ITEM_BLOCK_GAP) => self.sp(ITEM_GAP),
-                    _ => gap,
+                    _ => self.gap(&blocks[i - 1], b, gap),
                 };
             }
             y = self.block(b, x, y, w, fg);
@@ -476,20 +500,42 @@ impl<'a> Ctx<'a> {
         y
     }
 
+    /// The space between `prev` and `b`, `gap` unless a heading is involved.
+    fn gap(&self, prev: &Block, b: &Block, gap: f32) -> f32 {
+        match (prev, b) {
+            (Block::Heading(1, _), Block::Heading(..)) => self.sp(H3_ABOVE),
+            (Block::Heading(1, _), _) => self.sp(H1_BELOW),
+            (Block::Heading(2, _), _) => self.sp(H2_BELOW),
+            (Block::Heading(..), _) => self.sp(H3_BELOW),
+            (_, Block::Heading(l, _)) if *l <= 2 => self.sp(H12_ABOVE),
+            (_, Block::Heading(..)) => self.sp(H3_ABOVE),
+            _ => gap,
+        }
+    }
+
     fn block(&mut self, b: &Block, x: f32, y: f32, w: f32, fg: Rgb) -> f32 {
         let base = self.base;
         match b {
             Block::Heading(level, spans) => {
-                let scale = [1.9, 1.5, 1.25, 1.1, 1.0, 0.95][(*level as usize - 1).min(5)];
+                let scale = HEADING_SCALE[(*level as usize - 1).min(5)];
                 let st = TextStyle {
                     size: base * scale,
-                    line: self.lead(if *level <= 2 { 1.2 } else { 1.3 }),
-                    weight: Weight::SEMIBOLD,
-                    mono: false,
-                    color: if fg == self.theme.fg {
-                        self.theme.heading
+                    line: self.lead(match level {
+                        1 => 1.15,
+                        2 => 1.2,
+                        _ => 1.3,
+                    }),
+                    weight: Weight(if *level <= 3 {
+                        self.theme.heading_weight
                     } else {
-                        fg
+                        self.theme.heading_weight.max(600)
+                    }),
+                    mono: false,
+                    heading: true,
+                    color: match () {
+                        _ if fg != self.theme.fg => fg,
+                        _ if *level >= 6 => self.theme.muted,
+                        _ => self.theme.heading,
                     },
                     track: display_tracking(scale) + if self.dark { 0.004 } else { 0.0 },
                     tnum: false,
@@ -505,25 +551,7 @@ impl<'a> Ctx<'a> {
                         .to_string(),
                     y,
                 });
-                let mut y = y + self.balanced(spans, x, y, w, st);
-                if *level <= 2 {
-                    y += self.sp(0.25);
-                    let t = (base / 14.0).max(1.0);
-                    self.push(
-                        y,
-                        y + t,
-                        Item::Line {
-                            x0: x,
-                            y0: y,
-                            x1: x + w,
-                            y1: y,
-                            t,
-                            color: self.theme.rule,
-                        },
-                    );
-                    y += t;
-                }
-                y
+                y + self.balanced(spans, x, y, w, st)
             }
             Block::Paragraph(spans) => y + self.text(spans, x, y, w, self.body(fg)),
             Block::Code(lang, code) => {
@@ -579,7 +607,7 @@ impl<'a> Ctx<'a> {
                     let gutter = indent - base * 0.5;
                     match (item.task, start) {
                         (Some(done), _) => {
-                            self.checkbox(x + indent - base * 1.35, y + self.mid(true), done)
+                            self.checkbox(x + indent - base * 1.5, y + self.mid(true), done)
                         }
                         (None, None) => {
                             self.bullet(x + gutter, y + self.mid(false));
@@ -653,6 +681,7 @@ impl<'a> Ctx<'a> {
             line: self.lead(CODE_LINE),
             weight: Weight::NORMAL,
             mono: true,
+            heading: false,
             color: fg,
             track: 0.0,
             tnum: false,
@@ -782,13 +811,13 @@ impl<'a> Ctx<'a> {
     }
 
     fn checkbox(&mut self, x: f32, cy: f32, done: bool) {
-        let s = self.base * 0.85;
+        let s = self.base;
         let y = cy - s / 2.0;
-        let r = s * 0.22;
+        let r = s * 0.25;
         let t = self.theme;
         if !done {
             let color = opaque(t.muted);
-            let t = (s * 0.1).max(1.0);
+            let t = (s * 0.075).max(1.0);
             self.push(
                 y,
                 y + s,
@@ -1081,6 +1110,7 @@ pub fn layout(
     }
     let mono = TextStyle {
         mono: true,
+        heading: false,
         ..ctx.body(theme.fg)
     };
     let probe = ctx.shape(sample, mono, None, None);
@@ -1103,11 +1133,7 @@ pub fn layout(
     let mut y = base * 1.2;
     for (i, (_, b)) in doc.blocks.iter().enumerate() {
         if i > 0 {
-            y += match b {
-                Block::Heading(l, _) if *l <= 2 => ctx.sp(H12_ABOVE),
-                Block::Heading(..) => ctx.sp(H3_ABOVE),
-                _ => ctx.sp(PARA_GAP),
-            };
+            y += ctx.gap(&doc.blocks[i - 1].1, b, ctx.sp(PARA_GAP));
         }
         ctx.out.tops.push(y);
         ctx.wide = Some((wide_left, wide));
@@ -1376,7 +1402,7 @@ mod tests {
 
     #[test]
     fn resize_keeps_geometry_unless_breakout_is_used() {
-        let mut fonts = Fonts::load(None, None);
+        let mut fonts = Fonts::load(None, None, None);
         let prose = at("# Title\n\nSome text.", &mut fonts, 1500);
         let wider = at("", &mut fonts, 1730);
         assert!(prose.same_geometry(&wider));
@@ -1399,7 +1425,7 @@ mod tests {
 
     #[test]
     fn full_width_follows_the_pane() {
-        let mut fonts = Fonts::load(None, None);
+        let mut fonts = Fonts::load(None, None, None);
         let theme = crate::theme::Config::default().theme(None, None);
         let doc = crate::doc::parse("Some prose.");
         let mut at = |w| {

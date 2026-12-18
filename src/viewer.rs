@@ -132,7 +132,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let config = Config::load();
     let theme = config.theme(replies.fg, replies.bg);
     let size = tty.settled_size(replies.cell);
-    let fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
+    let fonts = config.fonts();
     let baseline = diff::sources(&src, &doc);
     let first_id = (std::process::id() & 0xffff) << 12 | 1;
     let mut v = Viewer {
@@ -1059,7 +1059,7 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
     };
     let t0 = Instant::now();
     let config = Config::load();
-    let mut fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
+    let mut fonts = config.fonts();
     let t1 = Instant::now();
     let doc = doc::parse(&src);
     highlight::build(&highlight::missing(&doc));
