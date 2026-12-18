@@ -21,27 +21,34 @@ use crate::theme::Syntax;
 
 /// Capture names the grammars' queries use; a capture takes the longest
 /// name it starts with (`function.method` is `function`).
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 29] = [
     "attribute",
     "boolean",
     "comment",
+    "conditional",
     "constant",
     "constant.builtin",
     "constructor",
     "embedded",
     "escape",
+    "field",
     "function",
     "function.builtin",
     "function.macro",
     "keyword",
     "label",
+    "method",
     "number",
     "operator",
+    "preproc",
     "property",
     "punctuation",
     "punctuation.special",
+    "repeat",
     "string",
+    "string.escape",
     "string.special",
+    "tag",
     "type",
     "variable.builtin",
 ];
@@ -52,11 +59,11 @@ pub fn color(s: &Syntax, i: usize) -> Option<Rgb> {
         &"attribute" | &"constructor" | &"label" | &"type" => s.kind,
         &"boolean" | &"constant" | &"constant.builtin" | &"number" => s.number,
         &"comment" => s.comment,
-        &"escape" | &"string.special" => s.escape,
-        &"function" | &"function.builtin" => s.function,
-        &"function.macro" | &"keyword" => s.keyword,
+        &"escape" | &"string.escape" | &"string.special" => s.escape,
+        &"function" | &"function.builtin" | &"method" | &"tag" => s.function,
+        &"conditional" | &"function.macro" | &"keyword" | &"preproc" | &"repeat" => s.keyword,
         &"operator" | &"punctuation.special" => s.operator,
-        &"property" => s.property,
+        &"field" | &"property" => s.property,
         &"punctuation" => s.punctuation,
         &"string" => s.string,
         &"variable.builtin" => s.builtin,
@@ -64,7 +71,19 @@ pub fn color(s: &Syntax, i: usize) -> Option<Rgb> {
     })
 }
 
-const LANGS: [&str; 6] = ["rust", "bash", "python", "json", "toml", "nix"];
+const LANGS: [&str; 11] = [
+    "rust",
+    "bash",
+    "python",
+    "json",
+    "toml",
+    "nix",
+    "javascript",
+    "typescript",
+    "tsx",
+    "yaml",
+    "lua",
+];
 
 /// The grammar for a fence tag, as an index into `LANGS`.
 fn language(tag: &str) -> Option<usize> {
@@ -75,6 +94,11 @@ fn language(tag: &str) -> Option<usize> {
         "json" | "jsonc" => 3,
         "toml" => 4,
         "nix" => 5,
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => 6,
+        "typescript" | "ts" | "mts" | "cts" => 7,
+        "tsx" => 8,
+        "yaml" | "yml" => 9,
+        "lua" => 10,
         _ => return None,
     })
 }
@@ -158,34 +182,54 @@ pub fn build(langs: &[usize]) {
 }
 
 fn configure(lang: &str) -> Option<HighlightConfiguration> {
-    let (language, query) = match lang {
+    use tree_sitter_javascript as js;
+    use tree_sitter_typescript as ts;
+    // TypeScript's query only adds to JavaScript's; its own patterns go first
+    // so they win. JavaScript's grammar parses JSX too.
+    let javascript = || format!("{}\n{}", js::HIGHLIGHT_QUERY, js::JSX_HIGHLIGHT_QUERY);
+    let typescript = || format!("{}\n{}", ts::HIGHLIGHTS_QUERY, js::HIGHLIGHT_QUERY);
+    let (language, query): (tree_sitter::Language, std::borrow::Cow<str>) = match lang {
         "rust" => (
             tree_sitter_rust::LANGUAGE.into(),
-            tree_sitter_rust::HIGHLIGHTS_QUERY,
+            tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
         ),
         "bash" => (
             tree_sitter_bash::LANGUAGE.into(),
-            tree_sitter_bash::HIGHLIGHT_QUERY,
+            tree_sitter_bash::HIGHLIGHT_QUERY.into(),
         ),
         "python" => (
             tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY,
+            tree_sitter_python::HIGHLIGHTS_QUERY.into(),
         ),
         "json" => (
             tree_sitter_json::LANGUAGE.into(),
-            tree_sitter_json::HIGHLIGHTS_QUERY,
+            tree_sitter_json::HIGHLIGHTS_QUERY.into(),
         ),
         "toml" => (
             tree_sitter_toml_ng::LANGUAGE.into(),
-            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY.into(),
         ),
         "nix" => (
             tree_sitter_nix::LANGUAGE.into(),
-            tree_sitter_nix::HIGHLIGHTS_QUERY,
+            tree_sitter_nix::HIGHLIGHTS_QUERY.into(),
+        ),
+        "javascript" => (js::LANGUAGE.into(), javascript().into()),
+        "typescript" => (ts::LANGUAGE_TYPESCRIPT.into(), typescript().into()),
+        "tsx" => (
+            ts::LANGUAGE_TSX.into(),
+            format!("{}\n{}", typescript(), js::JSX_HIGHLIGHT_QUERY).into(),
+        ),
+        "yaml" => (
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
+        ),
+        "lua" => (
+            tree_sitter_lua::LANGUAGE.into(),
+            tree_sitter_lua::HIGHLIGHTS_QUERY.into(),
         ),
         _ => return None,
     };
-    let mut config = HighlightConfiguration::new(language, lang, query, "", "").ok()?;
+    let mut config = HighlightConfiguration::new(language, lang, &query, "", "").ok()?;
     config.configure(&NAMES);
     Some(config)
 }
@@ -250,7 +294,7 @@ mod tests {
     use super::*;
 
     fn names(tag: &str, code: &str) -> Vec<(String, &'static str)> {
-        build(&[0, 1, 2, 3, 4, 5]);
+        build(&(0..LANGS.len()).collect::<Vec<_>>());
         highlight(tag, code)
             .unwrap()
             .into_iter()
@@ -267,6 +311,11 @@ mod tests {
             ("json", "{\"a\": true}", "true"),
             ("toml", "[a]\nb = 1", "1"),
             ("nix", "{ pkgs, ... }: pkgs.hello", "hello"),
+            ("js", "const a = 'x'; // c", "const"),
+            ("ts", "let n: number = 1;", "number"),
+            ("tsx", "const e = <div>{n}</div>;", "div"),
+            ("yml", "key: [1, true]", "true"),
+            ("lua", "local function f() return nil end", "function"),
         ];
         for (tag, code, word) in samples {
             let got = names(tag, code);
