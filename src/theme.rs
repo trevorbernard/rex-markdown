@@ -6,7 +6,7 @@
 //! ```text
 //! # key = value; colours are #rgb, #rrggbb or #rrggbbaa
 //! theme = catppuccin-mocha    # or: terminal, catppuccin-latte, ...
-//! background = transparent    # or: terminal, #1e1e2e
+//! background = transparent    # or: theme, terminal, #1e1e2e
 //! link = #89b4fa
 //! scale = 1.1
 //! density = 1.15              # >1 tighter, <1 looser
@@ -252,18 +252,23 @@ impl Config {
     pub fn theme(&self, term_fg: Option<Rgb>, term_bg: Option<Rgb>) -> Theme {
         let pal = palette(self.value("theme").unwrap_or(DEFAULT_THEME));
         let background = self.value("background").unwrap_or("transparent");
-        let explicit_bg = parse_color(background).map(|c| [c[0], c[1], c[2]]);
-        let page = explicit_bg
+        let base = pal.map(|p| p.base);
+        let page = parse_color(background)
+            .map(|c| [c[0], c[1], c[2]])
             .or(if background == "terminal" {
                 term_bg
             } else {
                 None
             })
-            .or(pal.map(|p| p.base))
+            .or(base)
             .or(term_bg)
             .unwrap_or(DEFAULT_BG);
+        // A light theme over a dark terminal (or the reverse) would be
+        // unreadable without its own background.
+        let clashes =
+            matches!((base, term_bg), (Some(b), Some(t)) if (luma(b) < 0.5) != (luma(t) < 0.5));
         let bg = match background {
-            "transparent" | "none" => None,
+            "transparent" | "none" if !clashes => None,
             _ => Some(page),
         };
         let fg = self
@@ -339,6 +344,21 @@ mod tests {
         assert_eq!((t.fg, t.link), (hex(0xcdd6f4), [255, 0, 0]));
         let t = Config::parse("background = terminal").theme(None, Some([1, 2, 3]));
         assert_eq!(t.bg, Some([1, 2, 3]));
+    }
+
+    #[test]
+    fn fills_when_theme_and_terminal_clash() {
+        let dark_term = Some([0x1e, 0x1e, 0x2e]);
+        let latte = Config::parse("theme = latte").theme(None, dark_term);
+        assert_eq!(latte.bg, Some(hex(0xeff1f5)));
+        let mocha = Config::parse("theme = mocha").theme(None, dark_term);
+        assert_eq!(mocha.bg, None);
+        let unknown_term = Config::parse("theme = latte").theme(None, None);
+        assert_eq!(unknown_term.bg, None);
+        let terminal = Config::parse("theme = terminal").theme(None, Some([250, 250, 250]));
+        assert_eq!(terminal.bg, None);
+        let forced = Config::parse("theme = mocha\nbackground = theme").theme(None, dark_term);
+        assert_eq!(forced.bg, Some(hex(0x1e1e2e)));
     }
 
     #[test]

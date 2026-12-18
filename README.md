@@ -120,7 +120,7 @@ Configure it in `~/.config/rex-markdown/config` (or `$REX_MARKDOWN_CONFIG`):
 ```ini
 theme = catppuccin-macchiato # also: catppuccin-latte, -frappe, -mocha (or just
                              # latte, frappe, macchiato, mocha), or terminal
-background = transparent    # or: terminal (opaque, the terminal's background colour), #24273a
+background = transparent    # or: theme (its base colour), terminal, #24273a
 # any colour of the theme can be overridden:
 foreground = #cad3f5
 heading = #cad3f5
@@ -135,6 +135,10 @@ mono_font = JetBrains Mono
 scale = 1.0                 # text size
 density = 1.0               # spacing: >1 tighter, <1 looser (0.5–2)
 ```
+
+A transparent background turns opaque on its own when the theme and the
+terminal disagree (a light theme on a dark terminal, or the reverse), so text
+stays readable.
 
 `theme = terminal` derives every colour from the terminal's own foreground and
 background instead, so the page matches any terminal theme, light or dark.
