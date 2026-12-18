@@ -248,8 +248,6 @@ pub fn open(doc: &Path) -> Result<(), String> {
             "-b",
             &block,
             "--split=right",
-            "--ratio",
-            "45",
             "--focus=false",
             "--label",
             "Markdown",

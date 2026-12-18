@@ -131,7 +131,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let replies = tty.query();
     let config = Config::load();
     let theme = config.theme(replies.fg, replies.bg);
-    let size = tty.size(replies.cell);
+    let size = tty.settled_size(replies.cell);
     let fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
     let baseline = diff::sources(&src, &doc);
     let first_id = (std::process::id() & 0xffff) << 12 | 1;

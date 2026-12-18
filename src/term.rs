@@ -51,6 +51,27 @@ impl Tty {
         }
     }
 
+    /// `size`, but in Rex waits up to 1s past the placeholder (80×24 of 8×16px
+    /// cells) a new pane has until the client sends its real size, so the first
+    /// layout isn't a tiny page.
+    pub fn settled_size(&self, fallback: Option<(u16, u16)>) -> Size {
+        const PLACEHOLDER: Size = Size {
+            cols: 80,
+            rows: 24,
+            cw: 8,
+            ch: 16,
+        };
+        let in_rex = std::env::var_os("REX_BLOCK").is_some();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let size = self.size(fallback);
+            if !in_rex || size != PLACEHOLDER || Instant::now() >= deadline {
+                return size;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Installs a SIGWINCH handler without SA_RESTART, so a resize interrupts `wait`.
     pub fn wake_on_resize(&self) {
         extern "C" fn noop(_: libc::c_int) {}
