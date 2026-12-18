@@ -11,7 +11,8 @@ use image::RgbaImage;
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 
 use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
-use crate::doc::{Block, Doc, Row, Span, slug};
+use crate::doc::{Block, Doc, Row, Span, SpanStyle, slug};
+use crate::highlight;
 use crate::theme::Theme;
 
 pub struct Fonts {
@@ -320,6 +321,9 @@ impl<'a> Ctx<'a> {
                     .color(color(theme.code_fg))
                     .metadata(META_CODE);
             }
+            if let Some(c) = s.style.color {
+                a = a.color(color(c));
+            }
             if let Some(l) = s.style.link {
                 a = a
                     .color(color(theme.link))
@@ -522,8 +526,11 @@ impl<'a> Ctx<'a> {
                 y
             }
             Block::Paragraph(spans) => y + self.text(spans, x, y, w, self.body(fg)),
-            Block::Code(code) => self.code(code, x, y, w, Some(self.theme.code_bg), fg),
-            Block::Html(html) => self.code(html, x, y, w, None, self.theme.muted),
+            Block::Code(lang, code) => {
+                let bg = Some(self.theme.code_bg);
+                self.code(code, lang.as_deref(), x, y, w, bg, fg)
+            }
+            Block::Html(html) => self.code(html, None, x, y, w, None, self.theme.muted),
             Block::Quote(kind, blocks) => {
                 let (bar, title) = match kind {
                     Some(k) => {
@@ -629,7 +636,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn code(&mut self, code: &str, x: f32, y: f32, w: f32, bg: Option<Rgba>, fg: Rgb) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn code(
+        &mut self,
+        code: &str,
+        lang: Option<&str>,
+        x: f32,
+        y: f32,
+        w: f32,
+        bg: Option<Rgba>,
+        fg: Rgb,
+    ) -> f32 {
         let pad = if bg.is_some() { self.sp(0.7) } else { 0.0 };
         let mut st = TextStyle {
             size: self.base * self.code_scale,
@@ -640,10 +657,13 @@ impl<'a> Ctx<'a> {
             track: 0.0,
             tnum: false,
         };
-        let span = [Span {
-            text: code.to_string(),
-            style: Default::default(),
-        }];
+        let span = match lang.and_then(|l| highlight::highlight(l, code)) {
+            Some(ranges) => self.highlighted(code, &ranges),
+            None => vec![Span {
+                text: code.to_string(),
+                style: Default::default(),
+            }],
+        };
         // Code keeps its line structure: break out of the measure, then shrink
         // to fit (to 60%), and wrap only past that.
         let mut buf = self.shape(&span, st, None, None);
@@ -678,6 +698,33 @@ impl<'a> Ctx<'a> {
         }
         self.place(buf, x + pad, y + pad, fg);
         y + h
+    }
+
+    /// Splits `code` into spans coloured by its highlight ranges.
+    fn highlighted(&self, code: &str, ranges: &highlight::Ranges) -> Vec<Span> {
+        let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+        let mut at = 0;
+        let mut push = |text: &str, color: Option<Rgb>| {
+            if !text.is_empty() {
+                spans.push(Span {
+                    text: text.to_string(),
+                    style: SpanStyle {
+                        color,
+                        ..Default::default()
+                    },
+                });
+            }
+        };
+        for (r, i) in ranges {
+            if r.start < at || r.end > code.len() {
+                continue;
+            }
+            push(&code[at..r.start], None);
+            push(&code[r.clone()], highlight::color(&self.theme.syntax, *i));
+            at = r.end;
+        }
+        push(&code[at..], None);
+        spans
     }
 
     /// Widens a block that needs more than the measure, staying centred on the

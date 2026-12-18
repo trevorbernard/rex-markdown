@@ -5,6 +5,9 @@ A markdown viewer that only renders markdown. It typesets the page itself
 graphics protocol, so headings are big, prose is proportional, and tables,
 task lists, alerts and images look like a document rather than a terminal.
 
+Fenced code tagged `rust`, `sh`/`bash`, `python`, `json`, `toml` or `nix` is
+syntax highlighted (tree-sitter) in the theme's colours.
+
 Built for [Rex](https://www.superlogical.com/rex) and Claude Code. It needs a
 terminal that implements the kitty graphics protocol (Rex, kitty, Ghostty);
 it doesn't work through tmux.

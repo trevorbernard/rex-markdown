@@ -1,6 +1,7 @@
 mod canvas;
 mod diff;
 mod doc;
+mod highlight;
 mod kitty;
 mod layout;
 mod outline;

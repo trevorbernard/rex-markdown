@@ -1,12 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::canvas::Canvas;
 use crate::diff;
 use crate::doc::{self, Doc};
+use crate::highlight;
 use crate::kitty;
 use crate::layout::{self, Changes, Fonts, ImageCache, Layout};
 use crate::outline::{self, Outline};
@@ -20,6 +23,8 @@ const TILE: u32 = 512;
 const POLL: Duration = Duration::from_millis(250);
 /// Frame interval while text types in.
 const FRAME: Duration = Duration::from_millis(16);
+/// How long the first paint waits for code highlighters.
+const WARM_WAIT: Duration = Duration::from_millis(40);
 /// How long the pane size must hold still before the page is laid out again.
 const SETTLE: Duration = Duration::from_millis(60);
 
@@ -82,6 +87,8 @@ struct Viewer {
     baseline: Vec<String>,
     changes: Changes,
     watch: Watch,
+    /// Readable once the highlighters being built in the background are ready.
+    warming: Option<UnixStream>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -116,6 +123,9 @@ pub fn run(opts: Opts) -> io::Result<()> {
         .filter(|p| p.is_file())
         .or(opts.file.clone());
     let (source, src) = read_source(file.as_deref())?;
+    // Highlighters build while the terminal answers its queries and fonts load.
+    let doc = doc::parse(&src);
+    let warming = highlight::warm(highlight::missing(&doc));
     let mut tty = Tty::open()?;
     tty.wake_on_resize();
     let replies = tty.query();
@@ -123,7 +133,6 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let theme = config.theme(replies.fg, replies.bg);
     let size = tty.size(replies.cell);
     let fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
-    let doc = doc::parse(&src);
     let baseline = diff::sources(&src, &doc);
     let first_id = (std::process::id() & 0xffff) << 12 | 1;
     let mut v = Viewer {
@@ -164,6 +173,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
         baseline,
         changes: Changes::default(),
         watch: Watch::new(),
+        warming,
     };
     v.rewatch();
     if let Some((c, _)) = &v.control {
@@ -171,6 +181,13 @@ pub fn run(opts: Opts) -> io::Result<()> {
     }
     v.out
         .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J");
+    // The first paint waits briefly for highlighters; later ones recolour.
+    if v.warming
+        .as_ref()
+        .is_some_and(|w| highlight::wait(w, WARM_WAIT))
+    {
+        v.warming = None;
+    }
     v.relayout();
     if let Some(at) = opts.at {
         v.scroll = at.clamp(0.0, 1.0) * v.max_scroll();
@@ -231,6 +248,14 @@ impl Viewer {
             if let Some(old) = self.retired.insert(t, id) {
                 self.stale.push(old);
             }
+        }
+    }
+
+    /// Starts building highlighters for languages the document has just gained.
+    fn warm(&mut self) {
+        let missing = highlight::missing(&self.doc);
+        if !missing.is_empty() {
+            self.warming = highlight::warm(missing);
         }
     }
 
@@ -533,6 +558,7 @@ impl Viewer {
         self.source = source;
         self.src = src;
         self.doc = doc::parse(&self.src);
+        self.warm();
         self.baseline = diff::sources(&self.src, &self.doc);
         self.changes = Changes::default();
         self.scroll = 0.0;
@@ -567,6 +593,7 @@ impl Viewer {
         let old_rows = self.animate.then(|| self.layout.text_rows(None));
         self.src = src;
         self.doc = doc::parse(&self.src);
+        self.warm();
         let after = diff::sources(&self.src, &self.doc);
         self.changes = diff::changes(&self.baseline, &after);
         self.relayout();
@@ -939,9 +966,14 @@ impl Viewer {
                     t.saturating_duration_since(Instant::now()).min(poll)
                 })
             };
-            let (key, file) = self.tty.wait_with(timeout, self.watch.fd());
-            if file && self.watch.drain() {
+            let warming = self.warming.as_ref().map(|w| w.as_fd());
+            let (key, ready) = self.tty.wait_with(timeout, &[self.watch.fd(), warming]);
+            if ready[0] && self.watch.drain() {
                 self.poll_files();
+            }
+            if ready[1] {
+                self.warming = None;
+                self.relayout();
             }
             if let Some(r) = &self.reveal {
                 if r.done(Instant::now()) {
@@ -1030,6 +1062,7 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
     let mut fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
     let t1 = Instant::now();
     let doc = doc::parse(&src);
+    highlight::build(&highlight::missing(&doc));
     let theme = config.theme(None, None);
     let layout = layout::layout(
         &doc,

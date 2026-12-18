@@ -64,24 +64,34 @@ impl Tty {
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {
-        self.wait_with(timeout, None).0
+        self.wait_with(timeout, &[]).0
     }
 
-    /// Waits for input on the tty or on `other`; reports which are readable.
-    pub fn wait_with(&self, timeout: Duration, other: Option<BorrowedFd<'_>>) -> (bool, bool) {
+    /// Waits for input on the tty or on any of `others`; reports which are
+    /// readable (the tty, then each of `others`).
+    pub fn wait_with(
+        &self,
+        timeout: Duration,
+        others: &[Option<BorrowedFd<'_>>],
+    ) -> (bool, Vec<bool>) {
         let ts = Timespec {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
         };
         let mut fds = vec![PollFd::new(&self.file, PollFlags::IN)];
-        if let Some(fd) = &other {
-            fds.push(PollFd::new(fd, PollFlags::IN));
+        let mut slots = Vec::with_capacity(others.len());
+        for fd in others {
+            slots.push(fd.as_ref().map(|fd| {
+                fds.push(PollFd::new(fd, PollFlags::IN));
+                fds.len() - 1
+            }));
         }
-        if !matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
-            return (false, false);
-        }
-        let ready = |f: &PollFd| f.revents().contains(PollFlags::IN);
-        (ready(&fds[0]), fds.get(1).is_some_and(ready))
+        let ok = matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0);
+        let ready = |i: usize| ok && fds[i].revents().contains(PollFlags::IN);
+        (
+            ready(0),
+            slots.iter().map(|s| s.is_some_and(ready)).collect(),
+        )
     }
 
     pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {

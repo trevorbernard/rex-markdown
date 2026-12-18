@@ -1,5 +1,5 @@
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -9,6 +9,8 @@ pub struct SpanStyle {
     pub code: bool,
     pub strike: bool,
     pub link: Option<usize>,
+    /// Overrides the text colour (syntax highlighting).
+    pub color: Option<[u8; 3]>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -23,7 +25,8 @@ pub type Row = Vec<Vec<Span>>;
 pub enum Block {
     Heading(u8, Vec<Span>),
     Paragraph(Vec<Span>),
-    Code(String),
+    /// Language from the fence's info string, and the code.
+    Code(Option<String>, String),
     Quote(Option<BlockQuoteKind>, Vec<Block>),
     List(Option<u64>, Vec<Item>),
     Rule,
@@ -66,6 +69,7 @@ struct Builder {
     images: Vec<(String, String)>,
     heading: Option<u8>,
     code: Option<String>,
+    lang: Option<String>,
     html: Option<String>,
     table: Option<(Vec<Alignment>, Vec<Row>)>,
     row: Vec<Vec<Span>>,
@@ -99,6 +103,7 @@ impl Builder {
             strike: self.strike > 0,
             code,
             link: self.link_stack.last().copied(),
+            color: None,
         };
         match self.spans.last_mut() {
             Some(last) if last.style == style && !code => last.text.push_str(t),
@@ -182,6 +187,7 @@ pub fn parse(src: &str) -> Doc {
         images: Vec::new(),
         heading: None,
         code: None,
+        lang: None,
         html: None,
         table: None,
         row: Vec::new(),
@@ -207,9 +213,17 @@ pub fn parse(src: &str) -> Doc {
                     b.stack
                         .push((Frame::Footnote(label.to_string()), Vec::new()));
                 }
-                Tag::CodeBlock(_) => {
+                Tag::CodeBlock(kind) => {
                     b.flush();
                     b.code = Some(String::new());
+                    b.lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split([',', ' ', '{'])
+                            .next()
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_ascii_lowercase),
+                        CodeBlockKind::Indented => None,
+                    };
                 }
                 Tag::HtmlBlock => {
                     b.flush();
@@ -255,7 +269,8 @@ pub fn parse(src: &str) -> Doc {
                     if code.ends_with('\n') {
                         code.pop();
                     }
-                    b.push_block(Block::Code(code));
+                    let lang = b.lang.take();
+                    b.push_block(Block::Code(lang, code));
                 }
                 TagEnd::HtmlBlock => {
                     let html = b.html.take().unwrap_or_default();

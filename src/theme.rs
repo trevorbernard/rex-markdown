@@ -17,6 +17,22 @@ use std::path::PathBuf;
 
 use crate::canvas::{Rgb, Rgba, luma, mix};
 
+/// Colours for highlighted code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Syntax {
+    pub keyword: Rgb,
+    pub string: Rgb,
+    pub comment: Rgb,
+    pub function: Rgb,
+    pub kind: Rgb,
+    pub number: Rgb,
+    pub property: Rgb,
+    pub operator: Rgb,
+    pub punctuation: Rgb,
+    pub builtin: Rgb,
+    pub escape: Rgb,
+}
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     /// None draws nothing behind the text, so the terminal shows through.
@@ -33,6 +49,7 @@ pub struct Theme {
     pub quote_bar: Rgba,
     /// Note, tip, important, warning, caution. Caution also marks removals.
     pub alerts: [Rgb; 5],
+    pub syntax: Syntax,
     /// Above 1 tightens line spacing and gaps; below 1 loosens them.
     pub density: f32,
     /// Text column width in average characters, unless `full`.
@@ -49,6 +66,8 @@ struct Palette {
     link: Rgb,
     code: Rgb,
     alerts: [Rgb; 5],
+    /// Sky, lavender, pink: the rest of the syntax colours.
+    extra: [Rgb; 3],
 }
 
 const fn hex(v: u32) -> Rgb {
@@ -60,6 +79,7 @@ const fn hex(v: u32) -> Rgb {
 const PALETTES: [Palette; 4] = [
     Palette {
         name: "catppuccin-latte",
+        extra: [hex(0x04a5e5), hex(0x7287fd), hex(0xea76cb)],
         base: hex(0xeff1f5),
         text: hex(0x4c4f69),
         muted: hex(0x7c7f93),
@@ -75,6 +95,7 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-frappe",
+        extra: [hex(0x99d1db), hex(0xbabbf1), hex(0xf4b8e4)],
         base: hex(0x303446),
         text: hex(0xc6d0f5),
         muted: hex(0x949cbb),
@@ -90,6 +111,7 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-macchiato",
+        extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
         base: hex(0x24273a),
         text: hex(0xcad3f5),
         muted: hex(0x939ab7),
@@ -105,6 +127,7 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-mocha",
+        extra: [hex(0x89dceb), hex(0xb4befe), hex(0xf5c2e7)],
         base: hex(0x1e1e2e),
         text: hex(0xcdd6f4),
         muted: hex(0x9399b2),
@@ -319,6 +342,42 @@ impl Config {
                 [0xb3, 0x2a, 0x4a]
             }),
             alerts,
+            syntax: match pal {
+                Some(p) => {
+                    let [blue, green, mauve, yellow, red] = p.alerts;
+                    let [sky, lavender, pink] = p.extra;
+                    Syntax {
+                        keyword: mauve,
+                        string: green,
+                        comment: p.muted,
+                        function: blue,
+                        kind: yellow,
+                        number: p.code,
+                        property: lavender,
+                        operator: sky,
+                        punctuation: p.muted,
+                        builtin: red,
+                        escape: pink,
+                    }
+                }
+                None => {
+                    let [blue, green, mauve, yellow, red] = TERMINAL_ALERTS;
+                    let muted = mix(fg, page, 0.4);
+                    Syntax {
+                        keyword: red,
+                        string: green,
+                        comment: muted,
+                        function: mauve,
+                        kind: yellow,
+                        number: blue,
+                        property: blue,
+                        operator: fg,
+                        punctuation: muted,
+                        builtin: red,
+                        escape: mauve,
+                    }
+                }
+            },
             // Fills are the text colour at low opacity, so they suit any background.
             code_bg: self
                 .color("code_background")
