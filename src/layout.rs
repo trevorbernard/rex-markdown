@@ -1259,7 +1259,7 @@ mod tests {
     use super::*;
 
     fn at(src: &str, fonts: &mut Fonts, width: u32) -> Layout {
-        let theme = crate::theme::Config::default().theme(None, None);
+        let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
         let doc = crate::doc::parse(src);
         layout(
             &doc,
@@ -1293,5 +1293,26 @@ mod tests {
         assert!((w.iter().sum::<f32>() - 300.0).abs() < 1.0);
         assert_eq!(w[2], 50.0);
         assert_eq!(fit_columns(&[10.0, 20.0], 100.0, 5.0), vec![10.0, 20.0]);
+    }
+
+    #[test]
+    fn full_width_follows_the_pane() {
+        let mut fonts = Fonts::load(None, None);
+        let theme = crate::theme::Config::default().theme(None, None);
+        let doc = crate::doc::parse("Some prose.");
+        let mut at = |w| {
+            layout(
+                &doc,
+                &mut fonts,
+                &mut ImageCache::new(),
+                Path::new("."),
+                theme,
+                w,
+                20.0,
+            )
+        };
+        let (narrow, wide) = (at(900), at(1600));
+        assert!(wide.column - narrow.column > 600.0);
+        assert!(!narrow.same_geometry(&wide));
     }
 }

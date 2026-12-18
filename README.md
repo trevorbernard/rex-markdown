@@ -49,7 +49,7 @@ rex-markdown open plan.md     # in Rex: show it in a viewer pane beside this one
 | `c` / `C` | next / previous change |
 | `Esc` | clear change marks |
 | `y` | copy the first code block in view |
-| `w` | toggle fixed / full width |
+| `w` | toggle full / fixed width |
 | `+` or `=` / `-` / `0` | zoom in / out / reset |
 | `r` | reload |
 | `h`, Backspace | back, after following a link |
@@ -135,7 +135,7 @@ font = Inter                # body face
 mono_font = JetBrains Mono
 scale = 1.0                 # text size
 density = 1.0               # spacing: >1 tighter, <1 looser (0.5–2)
-width = fixed               # or: full (fill the pane), or a column of N characters
+width = full                # or: fixed (a 68-character column), or a column of N characters
 ```
 
 A transparent background turns opaque on its own when the theme and the

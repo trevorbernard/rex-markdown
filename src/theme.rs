@@ -10,7 +10,7 @@
 //! link = #89b4fa
 //! scale = 1.1
 //! density = 1.15              # >1 tighter, <1 looser
-//! width = full                # or: fixed (68 characters), or a number of characters
+//! width = fixed               # or: full (the default), or a number of characters
 //! ```
 
 use std::path::PathBuf;
@@ -145,7 +145,7 @@ pub struct Config {
     pub mono_font: Option<String>,
     pub scale: f32,
     pub density: f32,
-    /// `width = fixed | full | N` (characters).
+    /// `width = full | fixed | N` (characters); full by default.
     pub chars: f32,
     pub full: bool,
     values: Vec<(String, String)>,
@@ -244,7 +244,7 @@ impl Config {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|n| n.is_finite())
                 .map_or(DEFAULT_CHARS, |n| n.clamp(30.0, 200.0)),
-            full: matches!(get("width").as_deref(), Some("full" | "100%")),
+            full: get("width").is_none_or(|w| w != "fixed" && w.parse::<f32>().is_err()),
             values,
         }
     }
@@ -394,7 +394,9 @@ mod tests {
             1.2
         );
         assert_eq!(c.mono_font.as_deref(), Some("Iosevka"));
-        assert_eq!((c.chars, c.full), (68.0, false));
+        assert_eq!((c.chars, c.full), (68.0, true));
+        assert!(!Config::parse("width = fixed").full);
+        assert!(!Config::parse("width = 90").full);
         assert!(Config::parse("width = full").full);
         assert_eq!(Config::parse("width = 90").chars, 90.0);
         assert_eq!(Config::parse("width = 5").chars, 30.0);
