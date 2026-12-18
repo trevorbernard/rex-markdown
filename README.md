@@ -5,32 +5,69 @@ A markdown viewer that only renders markdown. It typesets the page itself
 graphics protocol, so headings are big, prose is proportional, and tables,
 task lists, alerts and images look like a document rather than a terminal.
 
-Built for [Rex](https://www.superlogical.com/rex) and Claude Code, but it runs
-in any terminal that speaks the kitty graphics protocol.
+Built for [Rex](https://www.superlogical.com/rex) and Claude Code. It needs a
+terminal that implements the kitty graphics protocol (Rex, kitty, Ghostty);
+it doesn't work through tmux.
+
+## Install
+
+`nix build` only builds `./result`. The Claude Code hook, `/md` and the Rex
+action all run `rex-markdown` from `PATH`, so install it:
+
+```sh
+nix profile install ~/code/rex-markdown
+```
+
+or, in a NixOS or nix-darwin flake, add it as an input and to
+`environment.systemPackages`, and link its `share` files so Rex can load
+the Lua integration:
+
+```nix
+inputs.rex-markdown.url = "github:trevorbernard/rex-markdown";
+# in a module:
+environment.systemPackages = [ inputs.rex-markdown.packages.${pkgs.system}.default ];
+environment.pathsToLink = [ "/share/rex-markdown" ];
+```
+
+The package also provides `rmd`, a short alias.
 
 ## Use
 
 ```sh
 rex-markdown README.md        # view (also: rmd README.md, or `cat x.md | rmd`)
-rex-markdown open plan.md     # show in a viewer pane beside this Rex pane, reused
+rex-markdown open plan.md     # in Rex: show it in a viewer pane beside this one
 ```
 
-Keys: `j`/`k` scroll, `space`/`b` page, `d`/`u` half page, `g`/`G` top/bottom,
-`]`/`[` next/previous heading, `t` outline, `c`/`C` next/previous change,
-`Esc` clear change marks, `y` copy the code block in view, `+`/`-`/`0` zoom,
-`r` reload, `h` back, `q` quit. The mouse wheel scrolls; click a link to follow
-it, or a code block to copy it (OSC 52, so it lands on the clipboard of the
-machine running Rex).
+| Key | Action |
+| --- | --- |
+| `j` / `k`, arrows, mouse wheel | scroll (the wheel moves one row per step) |
+| `space` / `b`, PgDn / PgUp | page down / up |
+| `d` / `u` | half page |
+| `g` / `G`, Home / End | top / bottom |
+| `]` / `[` | next / previous heading |
+| `t` | outline (`j`/`k`, `Enter` to jump, `Esc` to close) |
+| `c` / `C` | next / previous change |
+| `Esc` | clear change marks |
+| `y` | copy the first code block in view |
+| `+` or `=` / `-` / `0` | zoom in / out / reset |
+| `r` | reload |
+| `h`, Backspace | back, after following a link |
+| `q` | quit |
 
-**Outline.** A rail of short dashes at the right edge, one per heading (to H3),
-marks where you are. Hover it to open the list of headings and click one to
-jump; `t` opens it from the keyboard (`j`/`k`, `Enter`, `Esc`). The rail hides
-when the pane is too narrow to fit it beside the text.
+Click a link to follow it, or a code block to copy it. Copying uses OSC 52,
+so the text lands on the clipboard of the machine running the Rex app.
 
-**Changes.** The file live-reloads. When an edit lands off screen the view
-jumps to it, and every block changed since you last left the pane gets a bar in
-the left gutter (a red tick where blocks were removed); the status line counts
-them. `c`/`C` step through them and `Esc` clears them.
+**Outline.** A rail of short dashes at the right edge, one per heading (to
+H3), marks where you are. Hover it to open the list of headings and click one
+to jump. The rail hides when the pane is too narrow to fit it beside the
+text; `t` still opens the list.
+
+**Changes.** The file live-reloads, and when an edit lands off screen the
+view jumps to it. Each top-level block (a paragraph, a whole list, a code
+block) that changed since you last left the pane gets a bar in the left
+gutter, and a red tick marks where blocks were removed. The status line
+counts them. If you never focus the pane, as when Claude edits a plan beside
+you, marks keep accumulating until you press `Esc`.
 
 ## Rex integration
 
@@ -43,22 +80,30 @@ them. `c`/`C` step through them and `Esc` clears them.
   from a remote server too. Relative `.md` links open in the viewer; `#anchors`
   scroll.
 - **One viewer per pane:** `rex-markdown open` reuses the viewer it started
-  beside the calling pane, and only splits once.
+  beside the calling pane, and only splits once. It only works inside a Rex
+  pane.
 - **Action:** `rex/markdown.lua` adds *Open Markdown…* to the command palette,
-  listing the markdown files under the focused pane's directory:
+  listing the markdown files under the focused pane's directory, and the
+  resume rule. Load it from `~/.config/rex/init.lua`; the path depends on how
+  you installed:
 
   ```lua
-  -- init.lua
+  -- nix profile install:
   dofile(os.getenv("HOME") .. "/.nix-profile/share/rex-markdown/markdown.lua")
+  -- NixOS / nix-darwin with pathsToLink (see Install):
+  -- dofile("/run/current-system/sw/share/rex-markdown/markdown.lua")
   rex.bind("shift+cmd+m", "markdown_open")
   ```
+
+  Then `rex config reload`, and check it with `rex config check`.
 
 ## Claude Code
 
 The plugin in `claude/` adds:
 
 - a `PostToolUse` hook: markdown files Claude writes or edits (plans, docs)
-  open in the viewer beside Claude's pane and update as Claude edits them;
+  open in the viewer beside Claude's pane and update as Claude edits them.
+  Outside Rex it does nothing;
 - the `/md [file]` skill, to open a file, or Claude's own answer, rendered.
 
 ```sh
@@ -66,30 +111,38 @@ claude plugin marketplace add ~/code/rex-markdown
 claude plugin install rex-markdown@rex-markdown
 ```
 
-`rex-markdown` must be on `PATH`.
-
 ## Theme
 
-By default the background is transparent, so the terminal's own background
-(colour, opacity, image) shows through, and every colour is derived from the
-terminal's foreground and background. Override any of it in
-`~/.config/rex-markdown/config` (or `$REX_MARKDOWN_CONFIG`):
+The default theme is Catppuccin Macchiato, drawn on a transparent background
+so the terminal's own background (colour, opacity, image) shows through.
+Configure it in `~/.config/rex-markdown/config` (or `$REX_MARKDOWN_CONFIG`):
 
 ```ini
-background = transparent    # or: terminal, #1e1e2e
-foreground = #cdd6f4
-heading = #f5e0dc
-muted = #7f849c
-link = #89b4fa
-code = #fab387              # inline code text
-code_background = #cdd6f414 # #rrggbbaa: alpha blends over the terminal
-rule = #cdd6f433
-quote = #cdd6f44d
-font = Inter                # any installed family
+theme = catppuccin-macchiato # also: catppuccin-latte, -frappe, -mocha (or just
+                             # latte, frappe, macchiato, mocha), or terminal
+background = transparent    # or: terminal (opaque, the terminal's background colour), #24273a
+# any colour of the theme can be overridden:
+foreground = #cad3f5
+heading = #cad3f5
+muted = #939ab7
+link = #8aadf4
+code = #f5a97f              # inline code text
+code_background = #cad3f514 # #rrggbbaa: alpha blends over the background
+rule = #cad3f533
+quote = #cad3f54d
+font = Inter                # body face
 mono_font = JetBrains Mono
 scale = 1.0                 # text size
 density = 1.0               # spacing: >1 tighter, <1 looser (0.5–2)
 ```
+
+`theme = terminal` derives every colour from the terminal's own foreground and
+background instead, so the page matches any terminal theme, light or dark.
+Alerts and removal marks use the theme's blue, green, mauve, yellow and red.
+
+`font` and `mono_font` take any installed family. A family that isn't
+bundled makes the viewer load the system's fonts, which adds roughly 170 ms
+to startup.
 
 ## Build
 

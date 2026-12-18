@@ -1,13 +1,15 @@
-//! Colours and fonts, derived from the terminal's own colours and overridden by
-//! `$XDG_CONFIG_HOME/rex-markdown/config` (or `$REX_MARKDOWN_CONFIG`):
+//! Colours and fonts: a named palette (Catppuccin Macchiato by default, or
+//! `terminal` to derive everything from the terminal's own colours) with
+//! per-key overrides from `$XDG_CONFIG_HOME/rex-markdown/config` (or
+//! `$REX_MARKDOWN_CONFIG`):
 //!
 //! ```text
 //! # key = value; colours are #rgb, #rrggbb or #rrggbbaa
-//! background = transparent   # or: terminal, #1e1e2e
-//! foreground = #cdd6f4
+//! theme = catppuccin-mocha    # or: terminal, catppuccin-latte, ...
+//! background = transparent    # or: terminal, #1e1e2e
 //! link = #89b4fa
 //! scale = 1.1
-//! density = 1.15             # >1 tighter, <1 looser
+//! density = 1.15              # >1 tighter, <1 looser
 //! ```
 
 use std::path::PathBuf;
@@ -28,8 +30,109 @@ pub struct Theme {
     pub code_bg: Rgba,
     pub rule: Rgba,
     pub quote_bar: Rgba,
+    /// Note, tip, important, warning, caution. Caution also marks removals.
+    pub alerts: [Rgb; 5],
     /// Above 1 tightens line spacing and gaps; below 1 loosens them.
     pub density: f32,
+}
+
+struct Palette {
+    name: &'static str,
+    base: Rgb,
+    text: Rgb,
+    muted: Rgb,
+    link: Rgb,
+    code: Rgb,
+    alerts: [Rgb; 5],
+}
+
+const fn hex(v: u32) -> Rgb {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+/// Catppuccin flavours: base, text, overlay2, blue, peach; alerts are blue,
+/// green, mauve, yellow, red.
+const PALETTES: [Palette; 4] = [
+    Palette {
+        name: "catppuccin-latte",
+        base: hex(0xeff1f5),
+        text: hex(0x4c4f69),
+        muted: hex(0x7c7f93),
+        link: hex(0x1e66f5),
+        code: hex(0xfe640b),
+        alerts: [
+            hex(0x1e66f5),
+            hex(0x40a02b),
+            hex(0x8839ef),
+            hex(0xdf8e1d),
+            hex(0xd20f39),
+        ],
+    },
+    Palette {
+        name: "catppuccin-frappe",
+        base: hex(0x303446),
+        text: hex(0xc6d0f5),
+        muted: hex(0x949cbb),
+        link: hex(0x8caaee),
+        code: hex(0xef9f76),
+        alerts: [
+            hex(0x8caaee),
+            hex(0xa6d189),
+            hex(0xca9ee6),
+            hex(0xe5c890),
+            hex(0xe78284),
+        ],
+    },
+    Palette {
+        name: "catppuccin-macchiato",
+        base: hex(0x24273a),
+        text: hex(0xcad3f5),
+        muted: hex(0x939ab7),
+        link: hex(0x8aadf4),
+        code: hex(0xf5a97f),
+        alerts: [
+            hex(0x8aadf4),
+            hex(0xa6da95),
+            hex(0xc6a0f6),
+            hex(0xeed49f),
+            hex(0xed8796),
+        ],
+    },
+    Palette {
+        name: "catppuccin-mocha",
+        base: hex(0x1e1e2e),
+        text: hex(0xcdd6f4),
+        muted: hex(0x9399b2),
+        link: hex(0x89b4fa),
+        code: hex(0xfab387),
+        alerts: [
+            hex(0x89b4fa),
+            hex(0xa6e3a1),
+            hex(0xcba6f7),
+            hex(0xf9e2af),
+            hex(0xf38ba8),
+        ],
+    },
+];
+
+const DEFAULT_THEME: &str = "catppuccin-macchiato";
+
+/// `terminal` is None; unknown names fall back to the default.
+fn palette(name: &str) -> Option<&'static Palette> {
+    let name = name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-")
+        .replace('é', "e");
+    if name == "terminal" {
+        return None;
+    }
+    let find = |n: &str| {
+        PALETTES
+            .iter()
+            .find(|p| p.name == n || p.name.strip_prefix("catppuccin-") == Some(n))
+    };
+    find(&name).or_else(|| find(DEFAULT_THEME))
 }
 
 pub struct Config {
@@ -42,6 +145,14 @@ pub struct Config {
 
 const DEFAULT_FG: Rgb = [0xd8, 0xdc, 0xe2];
 const DEFAULT_BG: Rgb = [0x1c, 0x1e, 0x24];
+/// GitHub's alert colours, for the terminal theme.
+const TERMINAL_ALERTS: [Rgb; 5] = [
+    [0x4a, 0x8f, 0xe7],
+    [0x3f, 0xb9, 0x50],
+    [0xab, 0x7d, 0xf8],
+    [0xd2, 0x99, 0x22],
+    [0xf8, 0x51, 0x49],
+];
 
 fn with_alpha(c: Rgb, a: f32) -> Rgba {
     [c[0], c[1], c[2], (a * 255.0).round() as u8]
@@ -124,47 +235,64 @@ impl Config {
     }
 
     fn color(&self, key: &str) -> Option<Rgba> {
-        let v = self.values.iter().rev().find(|(k, _)| k == key)?;
-        parse_color(&v.1)
+        parse_color(self.value(key)?)
     }
 
     fn rgb(&self, key: &str) -> Option<Rgb> {
         self.color(key).map(|c| [c[0], c[1], c[2]])
     }
 
-    /// Builds the theme from the terminal's reported colours plus overrides.
+    fn value(&self, key: &str) -> Option<&str> {
+        let v = self.values.iter().rev().find(|(k, _)| k == key)?;
+        Some(v.1.as_str())
+    }
+
+    /// Builds the theme from the named palette (or, for `terminal`, the
+    /// terminal's reported colours) plus overrides.
     pub fn theme(&self, term_fg: Option<Rgb>, term_bg: Option<Rgb>) -> Theme {
-        let background = self
-            .values
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "background")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("transparent");
+        let pal = palette(self.value("theme").unwrap_or(DEFAULT_THEME));
+        let background = self.value("background").unwrap_or("transparent");
         let explicit_bg = parse_color(background).map(|c| [c[0], c[1], c[2]]);
-        let page = explicit_bg.or(term_bg).unwrap_or(DEFAULT_BG);
+        let page = explicit_bg
+            .or(if background == "terminal" {
+                term_bg
+            } else {
+                None
+            })
+            .or(pal.map(|p| p.base))
+            .or(term_bg)
+            .unwrap_or(DEFAULT_BG);
         let bg = match background {
             "transparent" | "none" => None,
             _ => Some(page),
         };
-        let fg = self.rgb("foreground").or(term_fg).unwrap_or(DEFAULT_FG);
+        let fg = self
+            .rgb("foreground")
+            .or(pal.map(|p| p.text))
+            .or(term_fg)
+            .unwrap_or(DEFAULT_FG);
         let dark = luma(page) < 0.5;
+        let alerts = pal.map_or(TERMINAL_ALERTS, |p| p.alerts);
         Theme {
             bg,
             page,
             fg,
             heading: self.rgb("heading").unwrap_or(fg),
-            muted: self.rgb("muted").unwrap_or_else(|| mix(fg, page, 0.4)),
-            link: self.rgb("link").unwrap_or(if dark {
+            muted: self
+                .rgb("muted")
+                .or(pal.map(|p| p.muted))
+                .unwrap_or_else(|| mix(fg, page, 0.4)),
+            link: self.rgb("link").or(pal.map(|p| p.link)).unwrap_or(if dark {
                 [0x6c, 0xb6, 0xff]
             } else {
                 [0x09, 0x69, 0xda]
             }),
-            code_fg: self.rgb("code").unwrap_or(if dark {
+            code_fg: self.rgb("code").or(pal.map(|p| p.code)).unwrap_or(if dark {
                 [0xff, 0x9e, 0x80]
             } else {
                 [0xb3, 0x2a, 0x4a]
             }),
+            alerts,
             // Fills are the text colour at low opacity, so they suit any background.
             code_bg: self
                 .color("code_background")
@@ -188,11 +316,29 @@ mod tests {
     }
 
     #[test]
-    fn transparent_by_default() {
+    fn macchiato_transparent_by_default() {
         let t = Config::parse("").theme(Some([200, 200, 200]), Some([10, 10, 10]));
         assert!(t.bg.is_none());
-        assert_eq!(t.page, [10, 10, 10]);
-        assert_eq!(t.fg, [200, 200, 200]);
+        assert_eq!(t.page, hex(0x24273a));
+        assert_eq!(t.fg, hex(0xcad3f5));
+        assert_eq!(t.alerts[4], hex(0xed8796));
+    }
+
+    #[test]
+    fn named_themes() {
+        let term =
+            Config::parse("theme = terminal").theme(Some([200, 200, 200]), Some([10, 10, 10]));
+        assert_eq!((term.page, term.fg), ([10, 10, 10], [200, 200, 200]));
+        let latte = Config::parse("theme = Latte").theme(None, None);
+        assert_eq!(latte.fg, hex(0x4c4f69));
+        let frappe = Config::parse("theme = catppuccin-frappé").theme(None, None);
+        assert_eq!(frappe.page, hex(0x303446));
+        let unknown = Config::parse("theme = nope").theme(None, None);
+        assert_eq!(unknown.fg, hex(0xcad3f5));
+        let t = Config::parse("theme = mocha\nlink = #ff0000").theme(None, None);
+        assert_eq!((t.fg, t.link), (hex(0xcdd6f4), [255, 0, 0]));
+        let t = Config::parse("background = terminal").theme(None, Some([1, 2, 3]));
+        assert_eq!(t.bg, Some([1, 2, 3]));
     }
 
     #[test]

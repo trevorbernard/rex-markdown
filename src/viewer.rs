@@ -227,7 +227,8 @@ impl Viewer {
             width,
             base,
         );
-        self.layout.set_marks(&self.changes, self.theme.link);
+        self.layout
+            .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
         self.outline.generation += 1;
         self.outline.sel = None;
         self.scroll = (frac * self.max_scroll()).round();
@@ -641,7 +642,8 @@ impl Viewer {
         self.baseline = diff::sources(&self.src, &self.doc);
         if self.changes != Changes::default() {
             self.changes = Changes::default();
-            self.layout.set_marks(&self.changes, self.theme.link);
+            self.layout
+                .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
             self.free_tiles();
         }
     }

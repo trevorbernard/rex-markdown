@@ -516,7 +516,7 @@ impl<'a> Ctx<'a> {
             Block::Quote(kind, blocks) => {
                 let (bar, title) = match kind {
                     Some(k) => {
-                        let (c, title) = alert(*k);
+                        let (c, title) = alert(*k, &self.theme);
                         (opaque(c), title)
                     }
                     None => (self.theme.quote_bar, ""),
@@ -936,14 +936,15 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn alert(kind: BlockQuoteKind) -> (Rgb, &'static str) {
-    match kind {
-        BlockQuoteKind::Note => ([0x4a, 0x8f, 0xe7], "Note"),
-        BlockQuoteKind::Tip => ([0x3f, 0xb9, 0x50], "Tip"),
-        BlockQuoteKind::Important => ([0xab, 0x7d, 0xf8], "Important"),
-        BlockQuoteKind::Warning => ([0xd2, 0x99, 0x22], "Warning"),
-        BlockQuoteKind::Caution => ([0xf8, 0x51, 0x49], "Caution"),
-    }
+fn alert(kind: BlockQuoteKind, theme: &Theme) -> (Rgb, &'static str) {
+    let (i, title) = match kind {
+        BlockQuoteKind::Note => (0, "Note"),
+        BlockQuoteKind::Tip => (1, "Tip"),
+        BlockQuoteKind::Important => (2, "Important"),
+        BlockQuoteKind::Warning => (3, "Warning"),
+        BlockQuoteKind::Caution => (4, "Caution"),
+    };
+    (theme.alerts[i], title)
 }
 
 /// Shrinks the widest columns first until the table fits in `avail`.
@@ -1050,9 +1051,6 @@ pub fn layout(
     ctx.out.height = y + base * 2.0;
     ctx.out
 }
-
-/// Colour of the tick where blocks were removed.
-const REMOVED: Rgb = [0xf8, 0x51, 0x49];
 
 /// Draws a shaped buffer with its top-left at (x, y), in canvas coordinates
 /// offset by `canvas.y0`.
@@ -1189,8 +1187,8 @@ impl Layout {
     }
 
     /// Replaces the change markers: a bar beside each changed block and a
-    /// short red tick where blocks were removed.
-    pub fn set_marks(&mut self, changes: &Changes, color: Rgb) {
+    /// short tick in `removed` where blocks were removed.
+    pub fn set_marks(&mut self, changes: &Changes, color: Rgb, removed: Rgb) {
         self.marks.clear();
         let base = self.base_hint();
         let t = (base * 0.14).round().max(2.0);
@@ -1221,7 +1219,7 @@ impl Layout {
                 (None, None) => (base, self.left),
             };
             let h = base * 0.5;
-            self.marks.push(mark(gutter(left), y - h / 2.0, h, REMOVED));
+            self.marks.push(mark(gutter(left), y - h / 2.0, h, removed));
         }
     }
 
