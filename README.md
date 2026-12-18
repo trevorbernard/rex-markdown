@@ -108,7 +108,7 @@ The plugin in `claude/` adds:
 - the `/md [file]` skill, to open a file, or Claude's own answer, rendered.
 
 ```sh
-claude plugin marketplace add ~/code/rex-markdown
+claude plugin marketplace add trevorbernard/rex-markdown
 claude plugin install rex-markdown@rex-markdown
 ```
 
