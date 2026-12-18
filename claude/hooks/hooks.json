@@ -1,0 +1,17 @@
+{
+  "description": "Show markdown files Claude writes or edits in the Rex markdown viewer",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v rex-markdown >/dev/null && rex-markdown claude-hook; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

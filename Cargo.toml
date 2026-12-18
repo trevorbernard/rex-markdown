@@ -1,0 +1,22 @@
+[package]
+name = "rex-markdown"
+version = "0.1.0"
+edition = "2024"
+description = "Markdown viewer for Rex, rendered with the kitty graphics protocol"
+license = "MIT"
+
+[dependencies]
+argh = "0.1.19"
+base64 = "0.23.1"
+cosmic-text = "0.19.0"
+flate2 = "1.1.11"
+libc = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = "0.13.6"
+rustix = { version = "1.1.6", features = ["termios", "event", "stdio", "fs", "process"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,68 @@
+use std::io::Write;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+
+const CHUNK: usize = 4096;
+
+/// Transmits straight RGBA pixels as image `id`, zlib-compressed, without displaying it.
+pub fn transmit(out: &mut Vec<u8>, id: u32, w: u32, h: u32, rgba: &[u8]) {
+    let mut z = ZlibEncoder::new(Vec::with_capacity(rgba.len() / 8), Compression::fast());
+    z.write_all(rgba).unwrap();
+    let b64 = STANDARD.encode(z.finish().unwrap());
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(CHUNK).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let more = (i + 1 < chunks.len()) as u8;
+        if i == 0 {
+            let _ = write!(out, "\x1b_Ga=t,q=2,f=32,o=z,i={id},s={w},v={h},m={more};");
+        } else {
+            let _ = write!(out, "\x1b_Gm={more};");
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+}
+
+/// Shows the `src` rect (x, y, w, h) of image `id` with its top-left at pixel
+/// `(px, py)` of the screen, given the cell size. Re-placing the same image and
+/// placement id moves it.
+pub fn place(out: &mut Vec<u8>, id: u32, px: u32, py: u32, cell: (u32, u32), src: [u32; 4]) {
+    let (cw, ch) = cell;
+    let [sx, sy, sw, sh] = src;
+    let _ = write!(
+        out,
+        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p=1,x={sx},y={sy},w={sw},h={sh},X={},Y={},C=1\x1b\\",
+        py / ch + 1,
+        px / cw + 1,
+        px % cw,
+        py % ch,
+    );
+}
+
+pub fn unplace(out: &mut Vec<u8>, id: u32) {
+    let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id},p=1\x1b\\");
+}
+
+pub fn free(out: &mut Vec<u8>, id: u32) {
+    let _ = write!(out, "\x1b_Ga=d,q=2,d=I,i={id}\x1b\\");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_large_payloads() {
+        let mut out = Vec::new();
+        let noise: Vec<u8> = (0..30_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        transmit(&mut out, 7, 100, 100, &noise);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b_Ga=t,q=2,f=32,o=z,i=7,s=100,v=100,m=1;"));
+        assert!(s.contains("\x1b_Gm=0;"));
+        assert!(s.split("\x1b\\").all(|p| p.len() <= CHUNK + 64));
+    }
+}

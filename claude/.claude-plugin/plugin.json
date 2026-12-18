@@ -1,0 +1,5 @@
+{
+  "name": "rex-markdown",
+  "version": "0.1.0",
+  "description": "Render markdown Claude writes in a Rex viewer pane beside Claude's, live-reloading as it changes"
+}

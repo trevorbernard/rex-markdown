@@ -1,0 +1,1142 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
+    PhysicalGlyph, Renderer, Shaping, Style, SwashCache, UnderlineStyle, Weight, Wrap, fontdb,
+    render_decoration,
+};
+use image::RgbaImage;
+use pulldown_cmark::{Alignment, BlockQuoteKind};
+
+use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
+use crate::doc::{Block, Doc, Row, Span, slug};
+use crate::theme::Theme;
+
+pub struct Fonts {
+    pub fs: FontSystem,
+    pub cache: SwashCache,
+}
+
+impl Fonts {
+    /// Bundled fonts (Inter, JetBrains Mono, Noto Color Emoji) when
+    /// available, else the system's. Naming a family that isn't bundled, or
+    /// `REX_MARKDOWN_SYSTEM_FONTS=1`, adds system fonts.
+    pub fn load(sans: Option<&str>, mono: Option<&str>) -> Self {
+        let mut db = fontdb::Database::new();
+        let dir = std::env::var_os("REX_MARKDOWN_FONTS")
+            .map(PathBuf::from)
+            .or_else(|| option_env!("REX_MARKDOWN_FONTS").map(PathBuf::from))
+            .filter(|d| d.is_dir());
+        let bundled = dir.is_some();
+        if let Some(dir) = dir {
+            db.load_fonts_dir(dir);
+        }
+        let has = |db: &fontdb::Database, name: &str| {
+            db.faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == name))
+        };
+        let missing = [sans, mono].into_iter().flatten().any(|n| !has(&db, n));
+        if !bundled || missing || std::env::var_os("REX_MARKDOWN_SYSTEM_FONTS").is_some() {
+            db.load_system_fonts();
+        }
+        let (def_body, def_mono) = if bundled {
+            ("Inter", "JetBrains Mono")
+        } else {
+            ("DejaVu Sans", "DejaVu Sans Mono")
+        };
+        db.set_sans_serif_family(sans.unwrap_or(def_body));
+        db.set_monospace_family(mono.unwrap_or(def_mono));
+        let locale = std::env::var("LANG")
+            .ok()
+            .and_then(|l| l.split('.').next().map(|s| s.replace('_', "-")))
+            .filter(|l| !l.is_empty() && l != "C" && l != "POSIX")
+            .unwrap_or_else(|| "en-US".into());
+        Fonts {
+            fs: FontSystem::new_with_locale_and_db(locale, db),
+            cache: SwashCache::new(),
+        }
+    }
+}
+
+pub type ImageCache = HashMap<PathBuf, Option<Arc<RgbaImage>>>;
+
+enum Item {
+    Text {
+        x: f32,
+        y: f32,
+        buf: Buffer,
+        color: Rgb,
+    },
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        color: Rgba,
+    },
+    Stroke {
+        x: f32,
+        y: f32,
+        s: f32,
+        r: f32,
+        t: f32,
+        color: Rgba,
+    },
+    Line {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        t: f32,
+        color: Rgba,
+    },
+    Image {
+        x: i32,
+        y: i32,
+        img: Arc<RgbaImage>,
+    },
+}
+
+pub struct Hit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub link: usize,
+}
+
+pub struct Layout {
+    pub height: f32,
+    /// y of each top-level block, parallel to `Doc::blocks`.
+    pub tops: Vec<f32>,
+    pub anchors: HashMap<String, f32>,
+    pub hits: Vec<Hit>,
+    items: Vec<(f32, f32, Item)>,
+    /// Text column width and left edge, the breakout width, and the widest
+    /// any block asked to break out to.
+    pub column: f32,
+    pub left: f32,
+    wide: f32,
+    need: f32,
+}
+
+/// Inline and block code x-height relative to the body x-height.
+const CODE_XH: f32 = 0.87;
+/// Body x-height (per em) that the base size is tuned for: Inter's. Faces
+/// with a smaller eye are set larger to read at the same size.
+const REF_XH: f32 = 0.546;
+const CODE_LINE: f32 = 1.35;
+// Vertical rhythm, in multiples of the body size. Headings get more space above
+// than below; list items sit closer than paragraphs.
+const PARA_GAP: f32 = 0.7;
+const ITEM_GAP: f32 = 0.12;
+const ITEM_BLOCK_GAP: f32 = 0.35;
+const QUOTE_GAP: f32 = 0.6;
+const H12_ABOVE: f32 = 1.5;
+const H3_ABOVE: f32 = 1.15;
+const META_CODE: usize = 1;
+const META_LINK: usize = 2;
+/// Body measure, in average characters per line.
+const MEASURE: f32 = 68.0;
+/// Code and tables may break out of the measure up to this many times its width.
+const BREAKOUT: f32 = 1.45;
+
+struct Ctx<'a> {
+    fs: &'a mut FontSystem,
+    images: &'a mut ImageCache,
+    dir: &'a Path,
+    theme: Theme,
+    base: f32,
+    /// Light text on a dark page gets a little more leading and tracking.
+    dark: bool,
+    /// Left edge and width code and tables may widen into; top level only.
+    wide: Option<(f32, f32)>,
+    /// Offset from a body line's top to its baseline.
+    baseline: f32,
+    /// Body x-height and cap height, per em.
+    xh: f32,
+    cap: f32,
+    code_scale: f32,
+    depth: usize,
+    out: Layout,
+}
+
+fn color(c: Rgb) -> Color {
+    Color::rgb(c[0], c[1], c[2])
+}
+
+fn buf_height(buf: &Buffer) -> f32 {
+    buf.layout_runs()
+        .last()
+        .map(|r| r.line_top + r.line_height)
+        .unwrap_or(0.0)
+}
+
+fn buf_width(buf: &Buffer) -> f32 {
+    buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
+}
+
+#[derive(Clone, Copy)]
+struct TextStyle {
+    size: f32,
+    line: f32,
+    weight: Weight,
+    mono: bool,
+    color: Rgb,
+    /// Letter spacing in em.
+    track: f32,
+    /// Tabular figures, for numbers that line up.
+    tnum: bool,
+}
+
+/// Inter wants tighter tracking as it grows: about -0.02em at display sizes.
+fn display_tracking(scale: f32) -> f32 {
+    -0.025 * (scale - 1.0).clamp(0.0, 1.0)
+}
+
+/// x-height and cap height, per em, of the face that set the first glyph.
+fn face_metrics(fs: &mut FontSystem, buf: &Buffer) -> Option<(f32, f32)> {
+    let g = buf.layout_runs().next()?.glyphs.first()?;
+    let font = fs.get_font(g.font_id, g.font_weight)?;
+    let m = font.as_swash().metrics(&[]);
+    let em = m.units_per_em as f32;
+    (m.x_height > 0.0 && m.cap_height > 0.0).then(|| (m.x_height / em, m.cap_height / em))
+}
+
+fn line_count(buf: &Buffer) -> usize {
+    buf.layout_runs().count()
+}
+
+/// Words on the last line, to catch a lone word left on its own.
+fn last_line_words(buf: &Buffer) -> usize {
+    let Some(run) = buf.layout_runs().last() else {
+        return 0;
+    };
+    let (Some(a), Some(b)) = (run.glyphs.first(), run.glyphs.last()) else {
+        return 0;
+    };
+    let (lo, hi) = (a.start.min(b.start), a.end.max(b.end));
+    run.text
+        .get(lo..hi)
+        .map_or(0, |t| t.split_whitespace().count())
+}
+
+impl<'a> Ctx<'a> {
+    fn push(&mut self, top: f32, bottom: f32, item: Item) {
+        self.out.items.push((top, bottom, item));
+    }
+
+    fn shape(
+        &mut self,
+        spans: &[Span],
+        st: TextStyle,
+        w: Option<f32>,
+        align: Option<Align>,
+    ) -> Buffer {
+        let metrics = Metrics::new(st.size, (st.size * st.line).round());
+        let mut buf = Buffer::new(self.fs, metrics);
+        buf.set_size(w, None);
+        buf.set_wrap(Wrap::WordOrGlyph);
+        buf.set_tab_width(4);
+        let family = if st.mono {
+            Family::Monospace
+        } else {
+            Family::SansSerif
+        };
+        let mut features = FontFeatures::new();
+        if st.tnum {
+            features.enable(FeatureTag::new(b"tnum"));
+        }
+        let defaults = Attrs::new()
+            .family(family)
+            .weight(st.weight)
+            .color(color(st.color))
+            .letter_spacing(if st.mono { 0.0 } else { st.track })
+            .font_features(features);
+        let theme = self.theme;
+        let [lr, lg, lb] = theme.link;
+        let underline = Color::rgba(lr, lg, lb, 110);
+        let attrs = spans.iter().map(|s| {
+            let mut a = defaults.clone();
+            if s.style.bold {
+                a = a.weight(Weight::BOLD);
+            }
+            if s.style.italic {
+                a = a.style(Style::Italic);
+            }
+            if s.style.strike {
+                a = a.strikethrough();
+            }
+            if s.style.code {
+                a = a
+                    .family(Family::Monospace)
+                    .letter_spacing(0.0)
+                    .metrics(Metrics::new(st.size * self.code_scale, metrics.line_height))
+                    .color(color(theme.code_fg))
+                    .metadata(META_CODE);
+            }
+            if let Some(l) = s.style.link {
+                a = a
+                    .color(color(theme.link))
+                    .underline(UnderlineStyle::Single)
+                    .underline_color(underline)
+                    .metadata(META_LINK + l);
+            }
+            (s.text.as_str(), a)
+        });
+        buf.set_rich_text(attrs, &defaults, Shaping::Advanced, align);
+        buf.shape_until_scroll(self.fs, false);
+        buf
+    }
+
+    /// Places a shaped buffer, adding inline-code backgrounds and link hit boxes.
+    fn place(&mut self, buf: Buffer, x: f32, y: f32, color: Rgb) -> f32 {
+        let h = buf_height(&buf);
+        let pad = self.base * 0.18;
+        let mut rects = Vec::new();
+        for run in buf.layout_runs() {
+            let mut seg: Option<(usize, f32, f32)> = None;
+            let glyphs = run.glyphs.iter().map(|g| (g.metadata, g.x, g.x + g.w));
+            for (meta, x0, x1) in glyphs.chain(std::iter::once((0, 0.0, 0.0))) {
+                match &mut seg {
+                    Some((m, _, e)) if *m == meta => *e = e.max(x1),
+                    _ => {
+                        if let Some(s) = seg.take() {
+                            rects.push((s, run.line_top, run.line_height));
+                        }
+                        if meta != 0 {
+                            seg = Some((meta, x0, x1));
+                        }
+                    }
+                }
+            }
+        }
+        for ((meta, x0, x1), top, lh) in rects {
+            let (ry, rh) = (y + top + lh * 0.12, lh * 0.76);
+            if meta == META_CODE {
+                let item = Item::Rect {
+                    x: x + x0 - pad,
+                    y: ry,
+                    w: x1 - x0 + 2.0 * pad,
+                    h: rh,
+                    r: pad * 1.5,
+                    color: self.theme.code_bg,
+                };
+                self.push(ry, ry + rh, item);
+            } else {
+                let hit = Hit {
+                    x: x + x0,
+                    y: y + top,
+                    w: x1 - x0,
+                    h: lh,
+                    link: meta - META_LINK,
+                };
+                self.out.hits.push(hit);
+            }
+        }
+        self.push(y, y + h, Item::Text { x, y, buf, color });
+        h
+    }
+
+    /// Body text, re-wrapped slightly narrower when that saves a lone last word.
+    fn text(&mut self, spans: &[Span], x: f32, y: f32, w: f32, st: TextStyle) -> f32 {
+        let mut buf = self.shape(spans, st, Some(w), None);
+        let lines = line_count(&buf);
+        if lines >= 2 && last_line_words(&buf) == 1 {
+            for f in [0.96, 0.92] {
+                buf.set_size(Some(w * f), None);
+                buf.shape_until_scroll(self.fs, false);
+                if line_count(&buf) == lines && last_line_words(&buf) >= 2 {
+                    return self.place(buf, x, y, st.color);
+                }
+            }
+            buf.set_size(Some(w), None);
+            buf.shape_until_scroll(self.fs, false);
+        }
+        self.place(buf, x, y, st.color)
+    }
+
+    /// Headings wrap to even lines instead of a full line and a stub.
+    fn balanced(&mut self, spans: &[Span], x: f32, y: f32, w: f32, st: TextStyle) -> f32 {
+        let mut buf = self.shape(spans, st, Some(w), None);
+        let lines = line_count(&buf);
+        if lines >= 2 {
+            let (mut lo, mut hi) = (w * 0.4, w);
+            for _ in 0..8 {
+                let mid = (lo + hi) / 2.0;
+                buf.set_size(Some(mid), None);
+                buf.shape_until_scroll(self.fs, false);
+                if line_count(&buf) > lines {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            buf.set_size(Some(hi.ceil()), None);
+            buf.shape_until_scroll(self.fs, false);
+        }
+        self.place(buf, x, y, st.color)
+    }
+
+    /// A vertical gap of `k` body sizes, scaled by the density setting.
+    fn sp(&self, k: f32) -> f32 {
+        self.base * k / self.theme.density
+    }
+
+    /// Line height with its leading (the part above 1.0) scaled by density.
+    fn lead(&self, l: f32) -> f32 {
+        1.0 + (l - 1.0) / self.theme.density
+    }
+
+    fn line(&self) -> f32 {
+        self.lead(if self.dark { 1.48 } else { 1.44 })
+    }
+
+    fn body(&self, color: Rgb) -> TextStyle {
+        TextStyle {
+            size: self.base,
+            line: self.line(),
+            weight: Weight::NORMAL,
+            mono: false,
+            color,
+            track: if self.dark { 0.006 } else { 0.0 },
+            tnum: false,
+        }
+    }
+
+    /// The vertical centre of a body line's x-height (or cap height), from its top.
+    fn mid(&self, caps: bool) -> f32 {
+        self.baseline - self.base * if caps { self.cap } else { self.xh } / 2.0
+    }
+
+    fn blocks(&mut self, blocks: &[Block], x: f32, y: f32, w: f32, fg: Rgb, gap: f32) -> f32 {
+        let wide = self.wide.take();
+        let mut y = y;
+        for (i, b) in blocks.iter().enumerate() {
+            if i > 0 {
+                y += match b {
+                    Block::Heading(l, _) if *l <= 2 => self.sp(H12_ABOVE),
+                    Block::Heading(..) => self.sp(H3_ABOVE),
+                    Block::List(..) if gap == self.sp(ITEM_BLOCK_GAP) => self.sp(ITEM_GAP),
+                    _ => gap,
+                };
+            }
+            y = self.block(b, x, y, w, fg);
+        }
+        self.wide = wide;
+        y
+    }
+
+    fn block(&mut self, b: &Block, x: f32, y: f32, w: f32, fg: Rgb) -> f32 {
+        let base = self.base;
+        match b {
+            Block::Heading(level, spans) => {
+                let scale = [1.9, 1.5, 1.25, 1.1, 1.0, 0.95][(*level as usize - 1).min(5)];
+                let st = TextStyle {
+                    size: base * scale,
+                    line: self.lead(if *level <= 2 { 1.2 } else { 1.3 }),
+                    weight: Weight::SEMIBOLD,
+                    mono: false,
+                    color: if fg == self.theme.fg {
+                        self.theme.heading
+                    } else {
+                        fg
+                    },
+                    track: display_tracking(scale) + if self.dark { 0.004 } else { 0.0 },
+                    tnum: false,
+                };
+                self.out.anchors.entry(slug(spans)).or_insert(y);
+                let mut y = y + self.balanced(spans, x, y, w, st);
+                if *level <= 2 {
+                    y += self.sp(0.25);
+                    let t = (base / 14.0).max(1.0);
+                    self.push(
+                        y,
+                        y + t,
+                        Item::Line {
+                            x0: x,
+                            y0: y,
+                            x1: x + w,
+                            y1: y,
+                            t,
+                            color: self.theme.rule,
+                        },
+                    );
+                    y += t;
+                }
+                y
+            }
+            Block::Paragraph(spans) => y + self.text(spans, x, y, w, self.body(fg)),
+            Block::Code(code) => self.code(code, x, y, w, Some(self.theme.code_bg), fg),
+            Block::Html(html) => self.code(html, x, y, w, None, self.theme.muted),
+            Block::Quote(kind, blocks) => {
+                let (bar, title) = match kind {
+                    Some(k) => {
+                        let (c, title) = alert(*k);
+                        (opaque(c), title)
+                    }
+                    None => (self.theme.quote_bar, ""),
+                };
+                let inner = x + base * 1.1;
+                let mut cy = y;
+                if !title.is_empty() {
+                    let mut st = self.body([bar[0], bar[1], bar[2]]);
+                    st.weight = Weight::SEMIBOLD;
+                    let span = Span {
+                        text: title.into(),
+                        style: Default::default(),
+                    };
+                    cy += self.text(&[span], inner, cy, w - base * 1.1, st) + base * 0.3;
+                }
+                let fg = if kind.is_some() { fg } else { self.theme.muted };
+                let end = self.blocks(blocks, inner, cy, w - base * 1.1, fg, self.sp(QUOTE_GAP));
+                let bw = (base * 0.2).max(3.0);
+                self.push(
+                    y,
+                    end,
+                    Item::Rect {
+                        x,
+                        y,
+                        w: bw,
+                        h: end - y,
+                        r: bw / 2.0,
+                        color: bar,
+                    },
+                );
+                end
+            }
+            Block::List(start, items) => {
+                let indent = base * 1.6;
+                let mut y = y;
+                self.depth += 1;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        y += self.sp(ITEM_GAP);
+                    }
+                    let lh = (base * self.line()).round();
+                    let gutter = indent - base * 0.5;
+                    match (item.task, start) {
+                        (Some(done), _) => {
+                            self.checkbox(x + indent - base * 1.35, y + self.mid(true), done)
+                        }
+                        (None, None) => {
+                            self.bullet(x + gutter, y + self.mid(false));
+                        }
+                        (None, Some(n)) => {
+                            let span = Span {
+                                text: format!("{}.", n + i as u64),
+                                style: Default::default(),
+                            };
+                            let mut st = self.body(fg);
+                            st.tnum = true;
+                            let buf = self.shape(&[span], st, Some(gutter), Some(Align::Right));
+                            self.place(buf, x, y, st.color);
+                        }
+                    }
+                    let fg = if item.task == Some(true) {
+                        self.theme.muted
+                    } else {
+                        fg
+                    };
+                    y = self
+                        .blocks(
+                            &item.blocks,
+                            x + indent,
+                            y,
+                            w - indent,
+                            fg,
+                            self.sp(ITEM_BLOCK_GAP),
+                        )
+                        .max(y + lh);
+                }
+                self.depth -= 1;
+                y
+            }
+            Block::Rule => {
+                let y = y + self.sp(0.4);
+                let t = (base / 12.0).max(1.0);
+                self.push(
+                    y,
+                    y + t,
+                    Item::Line {
+                        x0: x,
+                        y0: y,
+                        x1: x + w,
+                        y1: y,
+                        t,
+                        color: self.theme.rule,
+                    },
+                );
+                y + t + self.sp(0.4)
+            }
+            Block::Table(aligns, rows) => self.table(aligns, rows, x, y, w, fg),
+            Block::Image(url, alt) => self.image(url, alt, x, y, w),
+        }
+    }
+
+    fn code(&mut self, code: &str, x: f32, y: f32, w: f32, bg: Option<Rgba>, fg: Rgb) -> f32 {
+        let pad = if bg.is_some() { self.sp(0.7) } else { 0.0 };
+        let mut st = TextStyle {
+            size: self.base * self.code_scale,
+            line: self.lead(CODE_LINE),
+            weight: Weight::NORMAL,
+            mono: true,
+            color: fg,
+            track: 0.0,
+            tnum: false,
+        };
+        let span = [Span {
+            text: code.to_string(),
+            style: Default::default(),
+        }];
+        // Code keeps its line structure: break out of the measure, then shrink
+        // to fit (to 60%), and wrap only past that.
+        let mut buf = self.shape(&span, st, None, None);
+        let natural = buf_width(&buf);
+        let (x, w) = self.breakout(x, w, natural.ceil() + 2.0 * pad);
+        let avail = w - 2.0 * pad;
+        if natural > avail {
+            st.size *= (avail / natural).max(0.6);
+            buf = self.shape(&span, st, Some(avail), None);
+        }
+        let h = buf_height(&buf) + 2.0 * pad;
+        if let Some(bg) = bg {
+            self.push(
+                y,
+                y + h,
+                Item::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    r: self.base * 0.35,
+                    color: bg,
+                },
+            );
+        }
+        self.place(buf, x + pad, y + pad, fg);
+        y + h
+    }
+
+    /// Widens a block that needs more than the measure, staying centred on the
+    /// column, when it sits at the top level.
+    fn breakout(&mut self, x: f32, w: f32, need: f32) -> (f32, f32) {
+        match self.wide {
+            Some((left, max)) if need > w => {
+                self.out.need = self.out.need.max(need);
+                let nw = need.min(max);
+                let nx = (x + w / 2.0 - nw / 2.0).max(left).round();
+                (nx, nw)
+            }
+            _ => (x, w),
+        }
+    }
+
+    /// List bullets, drawn so each level has the same optical weight: a disc,
+    /// a ring, then a square, centred on the x-height.
+    fn bullet(&mut self, right: f32, cy: f32) {
+        let d = self.base * 0.3;
+        let (x, y) = (right - d, cy - d / 2.0);
+        let color = opaque(self.theme.muted);
+        let item = match (self.depth - 1) % 3 {
+            0 => Item::Rect {
+                x,
+                y,
+                w: d,
+                h: d,
+                r: d / 2.0,
+                color,
+            },
+            1 => Item::Stroke {
+                x,
+                y,
+                s: d,
+                r: d / 2.0,
+                t: (d * 0.22).max(1.0),
+                color,
+            },
+            _ => {
+                let s = d * 0.85;
+                let (x, y) = (right - s, cy - s / 2.0);
+                Item::Rect {
+                    x,
+                    y,
+                    w: s,
+                    h: s,
+                    r: s * 0.15,
+                    color,
+                }
+            }
+        };
+        self.push(y, y + d, item);
+    }
+
+    fn checkbox(&mut self, x: f32, cy: f32, done: bool) {
+        let s = self.base * 0.85;
+        let y = cy - s / 2.0;
+        let r = s * 0.22;
+        let t = self.theme;
+        if !done {
+            let color = opaque(t.muted);
+            let t = (s * 0.1).max(1.0);
+            self.push(
+                y,
+                y + s,
+                Item::Stroke {
+                    x,
+                    y,
+                    s,
+                    r,
+                    t,
+                    color,
+                },
+            );
+            return;
+        }
+        let color = opaque(t.link);
+        self.push(
+            y,
+            y + s,
+            Item::Rect {
+                x,
+                y,
+                w: s,
+                h: s,
+                r,
+                color,
+            },
+        );
+        let lw = (s * 0.13).max(1.5);
+        let pts = [(0.26, 0.52), (0.43, 0.7), (0.76, 0.3)].map(|(a, b)| (x + s * a, y + s * b));
+        for w in pts.windows(2) {
+            let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+            let color = opaque(t.page);
+            self.push(
+                y,
+                y + s,
+                Item::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    t: lw,
+                    color,
+                },
+            );
+        }
+    }
+
+    fn table(
+        &mut self,
+        aligns: &[Alignment],
+        rows: &[Row],
+        x: f32,
+        y: f32,
+        w: f32,
+        fg: Rgb,
+    ) -> f32 {
+        let base = self.base;
+        let (px, py) = (base * 0.6, self.sp(0.26));
+        let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if ncols == 0 {
+            return y;
+        }
+        let mut cells: Vec<Vec<Buffer>> = Vec::new();
+        let mut natural = vec![0.0f32; ncols];
+        for (r, row) in rows.iter().enumerate() {
+            let mut st = self.body(fg);
+            st.tnum = true;
+            if r == 0 {
+                st.weight = Weight::SEMIBOLD;
+            }
+            let mut bufs = Vec::new();
+            for (c, nat) in natural.iter_mut().enumerate() {
+                let spans = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                let align = match aligns.get(c) {
+                    Some(Alignment::Center) => Some(Align::Center),
+                    Some(Alignment::Right) => Some(Align::Right),
+                    _ => None,
+                };
+                let buf = self.shape(spans, st, None, align);
+                *nat = nat.max(buf_width(&buf).ceil() + 2.0 * px);
+                bufs.push(buf);
+            }
+            cells.push(bufs);
+        }
+        let (x, w) = self.breakout(x, w, natural.iter().sum::<f32>().ceil());
+        let widths = fit_columns(&natural, w, base * 3.0);
+        let total_w: f32 = widths.iter().sum();
+        let t = (base / 14.0).max(1.0);
+        let theme = self.theme;
+        let mut cy = y;
+        for (r, bufs) in cells.into_iter().enumerate() {
+            let mut shaped = Vec::new();
+            let mut row_h: f32 = 0.0;
+            for (c, mut buf) in bufs.into_iter().enumerate() {
+                buf.set_size(Some(widths[c] - 2.0 * px), None);
+                buf.shape_until_scroll(self.fs, false);
+                row_h = row_h.max(buf_height(&buf));
+                shaped.push(buf);
+            }
+            let rh = row_h + 2.0 * py;
+            if r == 0 {
+                self.push(
+                    cy,
+                    cy + rh,
+                    Item::Rect {
+                        x,
+                        y: cy,
+                        w: total_w,
+                        h: rh,
+                        r: 0.0,
+                        color: theme.code_bg,
+                    },
+                );
+            }
+            let mut cx = x;
+            for (c, buf) in shaped.into_iter().enumerate() {
+                self.place(buf, cx + px, cy + py, fg);
+                cx += widths[c];
+            }
+            cy += rh;
+            if r == 0 || cy > y {
+                self.push(
+                    cy,
+                    cy + t,
+                    Item::Line {
+                        x0: x,
+                        y0: cy,
+                        x1: x + total_w,
+                        y1: cy,
+                        t,
+                        color: theme.rule,
+                    },
+                );
+            }
+        }
+        let line = |s: &mut Self, x0: f32, y0: f32, x1: f32, y1: f32| {
+            s.push(
+                y0.min(y1),
+                y0.max(y1) + t,
+                Item::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    t,
+                    color: theme.rule,
+                },
+            )
+        };
+        line(self, x, y, x + total_w, y);
+        let mut cx = x;
+        line(self, cx, y, cx, cy);
+        for w in &widths {
+            cx += w;
+            line(self, cx, y, cx, cy);
+        }
+        cy + t
+    }
+
+    fn image(&mut self, url: &str, alt: &str, x: f32, y: f32, w: f32) -> f32 {
+        let img = if url.contains("://") {
+            None
+        } else {
+            let path = self.dir.join(url.trim_start_matches("file://"));
+            self.images
+                .entry(path.clone())
+                .or_insert_with(|| image::open(&path).ok().map(|i| Arc::new(i.to_rgba8())))
+                .clone()
+        };
+        let Some(img) = img else {
+            let mut st = self.body(self.theme.muted);
+            st.weight = Weight::NORMAL;
+            let span = Span {
+                text: format!("[image: {}]", if alt.is_empty() { url } else { alt }),
+                style: Default::default(),
+            };
+            return y + self.text(&[span], x, y, w, st);
+        };
+        let img = if img.width() as f32 > w {
+            let nh = (img.height() as f32 * w / img.width() as f32)
+                .round()
+                .max(1.0) as u32;
+            Arc::new(image::imageops::resize(
+                &*img,
+                w as u32,
+                nh,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            img
+        };
+        let h = img.height() as f32;
+        self.push(
+            y,
+            y + h,
+            Item::Image {
+                x: x as i32,
+                y: y as i32,
+                img,
+            },
+        );
+        y + h
+    }
+}
+
+fn alert(kind: BlockQuoteKind) -> (Rgb, &'static str) {
+    match kind {
+        BlockQuoteKind::Note => ([0x4a, 0x8f, 0xe7], "Note"),
+        BlockQuoteKind::Tip => ([0x3f, 0xb9, 0x50], "Tip"),
+        BlockQuoteKind::Important => ([0xab, 0x7d, 0xf8], "Important"),
+        BlockQuoteKind::Warning => ([0xd2, 0x99, 0x22], "Warning"),
+        BlockQuoteKind::Caution => ([0xf8, 0x51, 0x49], "Caution"),
+    }
+}
+
+/// Shrinks the widest columns first until the table fits in `avail`.
+fn fit_columns(natural: &[f32], avail: f32, min: f32) -> Vec<f32> {
+    if natural.iter().sum::<f32>() <= avail {
+        return natural.to_vec();
+    }
+    let (mut lo, mut hi) = (0.0f32, natural.iter().copied().fold(0.0, f32::max));
+    for _ in 0..30 {
+        let cap = (lo + hi) / 2.0;
+        let sum: f32 = natural.iter().map(|n| n.min(cap.max(min))).sum();
+        if sum > avail { hi = cap } else { lo = cap }
+    }
+    natural.iter().map(|n| n.min(lo.max(min))).collect()
+}
+
+/// Lays the document out in a column centred in `width` pixels.
+pub fn layout(
+    doc: &Doc,
+    fonts: &mut Fonts,
+    images: &mut ImageCache,
+    dir: &Path,
+    theme: Theme,
+    width: u32,
+    base: f32,
+) -> Layout {
+    let margin = (base * 1.5).min(width as f32 * 0.05).max(base * 0.6);
+    let avail = (width as f32 - 2.0 * margin).max(base * 8.0);
+    let mut ctx = Ctx {
+        fs: &mut fonts.fs,
+        images,
+        dir,
+        theme,
+        base,
+        dark: luma(theme.page) < 0.5,
+        wide: None,
+        baseline: 0.0,
+        xh: REF_XH,
+        cap: 0.727,
+        code_scale: CODE_XH,
+        depth: 0,
+        out: Layout {
+            height: 0.0,
+            tops: Vec::with_capacity(doc.blocks.len()),
+            anchors: HashMap::new(),
+            hits: Vec::new(),
+            items: Vec::new(),
+            column: 0.0,
+            left: 0.0,
+            wide: 0.0,
+            need: 0.0,
+        },
+    };
+    // Sizes and the measure come from the faces themselves.
+    let sample = Span {
+        text: "The quick brown fox jumps over the lazy dog, then reads the manual.".into(),
+        style: Default::default(),
+    };
+    let sample = std::slice::from_ref(&sample);
+    let probe = ctx.shape(sample, ctx.body(theme.fg), None, None);
+    if let Some((xh, cap)) = face_metrics(ctx.fs, &probe) {
+        ctx.base = base * (REF_XH / xh).clamp(0.9, 1.25);
+        (ctx.xh, ctx.cap) = (xh, cap);
+    }
+    let mono = TextStyle {
+        mono: true,
+        ..ctx.body(theme.fg)
+    };
+    let probe = ctx.shape(sample, mono, None, None);
+    if let Some((mxh, _)) = face_metrics(ctx.fs, &probe) {
+        ctx.code_scale = CODE_XH * ctx.xh / mxh;
+    }
+    let base = ctx.base;
+    let probe = ctx.shape(sample, ctx.body(theme.fg), None, None);
+    let ch = buf_width(&probe) / sample[0].text.chars().count() as f32;
+    ctx.baseline = probe.layout_runs().next().map_or(base, |r| r.line_y);
+    let col = avail.min((ch * MEASURE).round());
+    let x = ((width as f32 - col) / 2.0).max(0.0).round();
+    let wide = avail.min(col * BREAKOUT);
+    let wide_left = ((width as f32 - wide) / 2.0).max(0.0);
+    (ctx.out.column, ctx.out.left, ctx.out.wide) = (col, x, wide);
+    let mut y = base * 1.2;
+    for (i, (_, b)) in doc.blocks.iter().enumerate() {
+        if i > 0 {
+            y += match b {
+                Block::Heading(l, _) if *l <= 2 => ctx.sp(H12_ABOVE),
+                Block::Heading(..) => ctx.sp(H3_ABOVE),
+                _ => ctx.sp(PARA_GAP),
+            };
+        }
+        ctx.out.tops.push(y);
+        ctx.wide = Some((wide_left, wide));
+        y = ctx.block(b, x, y, col, theme.fg);
+        ctx.wide = None;
+    }
+    ctx.out.height = y + base * 2.0;
+    ctx.out
+}
+
+struct Painter<'a> {
+    canvas: &'a mut Canvas,
+    ox: i32,
+    oy: i32,
+}
+
+impl Renderer for Painter<'_> {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, c: Color) {
+        let (x, y) = ((self.ox + x) as f32, (self.oy + y) as f32);
+        self.canvas
+            .fill_rect(x, y, w as f32, h as f32, [c.r(), c.g(), c.b(), c.a()]);
+    }
+
+    fn glyph(&mut self, _: PhysicalGlyph, _: Color) {}
+}
+
+impl Layout {
+    pub fn empty() -> Self {
+        Layout {
+            height: 0.0,
+            tops: Vec::new(),
+            anchors: HashMap::new(),
+            hits: Vec::new(),
+            items: Vec::new(),
+            column: 0.0,
+            left: 0.0,
+            wide: 0.0,
+            need: 0.0,
+        }
+    }
+
+    /// Whether this layout would come out the same, up to a horizontal shift,
+    /// with the geometry of `other` (a layout of any document at another width).
+    pub fn same_geometry(&self, other: &Layout) -> bool {
+        self.column == other.column && self.need.min(self.wide) == self.need.min(other.wide)
+    }
+
+    /// Rasterizes everything that intersects the canvas strip.
+    pub fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
+        let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
+        for (t, b, item) in &self.items {
+            if *b < top || *t > bottom {
+                continue;
+            }
+            match item {
+                Item::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    r,
+                    color,
+                } => canvas.round_rect(*x, *y, *w, *h, *r, *color),
+                Item::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    t,
+                    color,
+                } => canvas.line(*x0, *y0, *x1, *y1, *t, *color),
+                Item::Stroke {
+                    x,
+                    y,
+                    s,
+                    r,
+                    t,
+                    color,
+                } => canvas.square_stroke(*x, *y, *s, *r, *t, *color),
+                Item::Image { x, y, img } => canvas.image(*x, *y, img),
+                Item::Text { x, y, buf, color } => {
+                    let def = Color::rgb(color[0], color[1], color[2]);
+                    for run in buf.layout_runs() {
+                        if y + run.line_top > bottom || y + run.line_top + run.line_height < top {
+                            continue;
+                        }
+                        for g in run.glyphs {
+                            let pg = g.physical((*x, y + run.line_y), 1.0);
+                            let c = g.color_opt.unwrap_or(def);
+                            fonts
+                                .cache
+                                .with_pixels(&mut fonts.fs, pg.cache_key, c, |dx, dy, c| {
+                                    canvas.blend(pg.x + dx, pg.y + dy, [c.r(), c.g(), c.b()], c.a())
+                                });
+                        }
+                        let mut p = Painter {
+                            canvas,
+                            ox: x.round() as i32,
+                            oy: y.round() as i32,
+                        };
+                        render_decoration(&mut p, &run, def);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.hits
+            .iter()
+            .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
+            .map(|h| h.link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(src: &str, fonts: &mut Fonts, width: u32) -> Layout {
+        let theme = crate::theme::Config::default().theme(None, None);
+        let doc = crate::doc::parse(src);
+        layout(
+            &doc,
+            fonts,
+            &mut ImageCache::new(),
+            Path::new("."),
+            theme,
+            width,
+            20.0,
+        )
+    }
+
+    #[test]
+    fn resize_keeps_geometry_unless_breakout_is_used() {
+        let mut fonts = Fonts::load(None, None);
+        let prose = at("# Title\n\nSome text.", &mut fonts, 1500);
+        let wider = at("", &mut fonts, 1730);
+        assert!(prose.same_geometry(&wider));
+        assert_eq!(wider.left - prose.left, 115.0);
+        let code = format!("```\n{}\n```", "x".repeat(400));
+        // A block that breaks out as far as the pane allows reflows when it widens.
+        let narrow = at(&code, &mut fonts, 900);
+        assert!(!narrow.same_geometry(&at("", &mut fonts, 1100)));
+        assert!(at("# Title", &mut fonts, 900).same_geometry(&at("", &mut fonts, 1100)));
+        assert!(!prose.same_geometry(&at("", &mut fonts, 500)));
+    }
+
+    #[test]
+    fn columns_fit() {
+        let w = fit_columns(&[100.0, 400.0, 50.0], 300.0, 30.0);
+        assert!((w.iter().sum::<f32>() - 300.0).abs() < 1.0);
+        assert_eq!(w[2], 50.0);
+        assert_eq!(fit_columns(&[10.0, 20.0], 100.0, 5.0), vec![10.0, 20.0]);
+    }
+}

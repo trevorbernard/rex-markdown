@@ -1,0 +1,317 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::termios::{self, OptionalActions, Termios};
+
+use crate::canvas::Rgb;
+
+pub struct Tty {
+    pub file: File,
+    saved: Termios,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+    pub cw: u16,
+    pub ch: u16,
+}
+
+impl Tty {
+    pub fn open() -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let saved = termios::tcgetattr(&file)?;
+        let mut raw = saved.clone();
+        raw.make_raw();
+        termios::tcsetattr(&file, OptionalActions::Flush, &raw)?;
+        Ok(Tty { file, saved })
+    }
+
+    /// Cell size comes from the pixel fields of TIOCGWINSZ, else `fallback`
+    /// (from a CSI 16 t reply), else a guess.
+    pub fn size(&self, fallback: Option<(u16, u16)>) -> Size {
+        let ws = termios::tcgetwinsize(&self.file).ok();
+        let (cols, rows, xp, yp) = ws
+            .map(|w| (w.ws_col.max(1), w.ws_row.max(2), w.ws_xpixel, w.ws_ypixel))
+            .unwrap_or((80, 24, 0, 0));
+        let (cw, ch) = if xp > 0 && yp > 0 {
+            (xp / cols, yp / rows)
+        } else {
+            fallback.unwrap_or((8, 16))
+        };
+        Size {
+            cols,
+            rows,
+            cw: cw.max(1),
+            ch: ch.max(1),
+        }
+    }
+
+    /// Installs a SIGWINCH handler without SA_RESTART, so a resize interrupts `wait`.
+    pub fn wake_on_resize(&self) {
+        extern "C" fn noop(_: libc::c_int) {}
+        // SAFETY: the handler does nothing, so it is async-signal-safe.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = noop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+        }
+    }
+
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let ts = Timespec {
+            tv_sec: timeout.as_secs() as _,
+            tv_nsec: timeout.subsec_nanos() as _,
+        };
+        let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
+        matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+    }
+
+    pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        let mut tmp = [0u8; 4096];
+        let n = self.file.read(&mut tmp)?;
+        buf.extend_from_slice(&tmp[..n]);
+        Ok(())
+    }
+
+    /// Asks for the foreground and background colours and the cell size, then
+    /// reads replies until the device-attributes answer that every terminal sends.
+    pub fn query(&mut self) -> Replies {
+        let _ = self
+            .file
+            .write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[16t\x1b[c");
+        let _ = self.file.flush();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut buf = Vec::new();
+        while !has_da1(&buf) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.wait(left) || self.read_some(&mut buf).is_err() {
+                break;
+            }
+        }
+        parse_replies(&buf)
+    }
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(&self.file, OptionalActions::Flush, &self.saved);
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Replies {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub cell: Option<(u16, u16)>,
+}
+
+fn has_da1(buf: &[u8]) -> bool {
+    buf.windows(3).enumerate().any(|(i, w)| {
+        w == b"\x1b[?"
+            && buf[i + 3..]
+                .iter()
+                .find(|b| !b.is_ascii_digit() && **b != b';')
+                == Some(&b'c')
+    })
+}
+
+fn parse_replies(buf: &[u8]) -> Replies {
+    let s = String::from_utf8_lossy(buf);
+    let mut r = Replies::default();
+    for (key, slot) in [("\x1b]10;", &mut r.fg), ("\x1b]11;", &mut r.bg)] {
+        if let Some(i) = s.find(key) {
+            *slot = parse_rgb(&s[i + key.len()..]);
+        }
+    }
+    if let Some(i) = s.find("\x1b[6;") {
+        let rest = &s[i + 4..];
+        if let Some(end) = rest.find('t') {
+            let mut it = rest[..end].split(';').filter_map(|n| n.parse::<u16>().ok());
+            if let (Some(h), Some(w)) = (it.next(), it.next()) {
+                r.cell = Some((w, h));
+            }
+        }
+    }
+    r
+}
+
+/// Parses `rgb:RRRR/GGGG/BBBB` (1–4 hex digits per channel).
+fn parse_rgb(s: &str) -> Option<Rgb> {
+    let s = s.strip_prefix("rgb:")?;
+    let end = s.find(['\x1b', '\x07']).unwrap_or(s.len());
+    let mut out = [0u8; 3];
+    let parts: Vec<&str> = s[..end].split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    for (o, p) in out.iter_mut().zip(parts) {
+        let v = u32::from_str_radix(p, 16).ok()?;
+        let max = (1u32 << (4 * p.len())) - 1;
+        *o = (v * 255 / max.max(1)) as u8;
+    }
+    Some(out)
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Key {
+    Char(char),
+    Ctrl(char),
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Backspace,
+    Esc,
+    WheelUp,
+    WheelDown,
+    Click(u16, u16),
+    FocusIn,
+    FocusOut,
+    /// The terminal no longer has kitty image `id` (an error reply to a placement).
+    ImageGone(u32),
+}
+
+/// Decodes complete key sequences from `buf`, leaving any partial one in place.
+pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        let rest = &buf[i..];
+        let (key, used) = match rest[0] {
+            0x1b => match parse_escape(rest) {
+                Some(r) => r,
+                None if rest.len() == 1 => (Some(Key::Esc), 1),
+                None => break,
+            },
+            0x7f | 0x08 => (Some(Key::Backspace), 1),
+            b'\r' | b'\n' => (Some(Key::Char('\n')), 1),
+            c @ 1..=26 => (Some(Key::Ctrl((c - 1 + b'a') as char)), 1),
+            _ => {
+                let len = utf8_len(rest[0]);
+                if rest.len() < len {
+                    break;
+                }
+                let ch = std::str::from_utf8(&rest[..len])
+                    .ok()
+                    .and_then(|s| s.chars().next());
+                (ch.map(Key::Char), len)
+            }
+        };
+        keys.extend(key);
+        i += used;
+    }
+    buf.drain(..i);
+    keys
+}
+
+/// `ESC _G i=ID[,...];ENOENT... ESC \\`: a kitty error about a missing image.
+fn graphics_error(s: &[u8]) -> Option<Key> {
+    let body = std::str::from_utf8(s.strip_prefix(b"\x1b_G")?).ok()?;
+    let (keys, msg) = body.split_once(';')?;
+    if !msg.starts_with("ENOENT") {
+        return None;
+    }
+    let id = keys.split(',').find_map(|kv| kv.strip_prefix("i="))?;
+    id.parse().ok().map(Key::ImageGone)
+}
+
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0xf0..=0xff => 4,
+        0xe0..=0xef => 3,
+        0xc0..=0xdf => 2,
+        _ => 1,
+    }
+}
+
+/// Returns None when the sequence is incomplete.
+fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
+    match s.get(1)? {
+        b'[' => {}
+        b'O' => {
+            let k = match s.get(2)? {
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                b'H' => Key::Home,
+                b'F' => Key::End,
+                _ => return Some((None, 3)),
+            };
+            return Some((Some(k), 3));
+        }
+        b']' | b'P' | b'_' => {
+            // String sequences (stray replies): skip through ST or BEL.
+            let end = s.windows(2).position(|w| w == b"\x1b\\").map(|p| p + 2);
+            let bel = s.iter().position(|b| *b == 7).map(|p| p + 1);
+            let used = end.or(bel)?;
+            return Some((graphics_error(&s[..used]), used));
+        }
+        _ => return Some((Some(Key::Esc), 1)),
+    }
+    let end = s[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 2;
+    let params = std::str::from_utf8(&s[2..end]).unwrap_or("");
+    let fin = s[end];
+    let key = match (fin, params) {
+        (b'A', _) => Some(Key::Up),
+        (b'B', _) => Some(Key::Down),
+        (b'H', _) => Some(Key::Home),
+        (b'F', _) => Some(Key::End),
+        (b'I', "") => Some(Key::FocusIn),
+        (b'O', "") => Some(Key::FocusOut),
+        (b'~', "5") => Some(Key::PageUp),
+        (b'~', "6") => Some(Key::PageDown),
+        (b'~', "1" | "7") => Some(Key::Home),
+        (b'~', "4" | "8") => Some(Key::End),
+        (b'M', p) if p.starts_with('<') => {
+            let n: Vec<u16> = p[1..].split(';').filter_map(|x| x.parse().ok()).collect();
+            match n.as_slice() {
+                [64, ..] => Some(Key::WheelUp),
+                [65, ..] => Some(Key::WheelDown),
+                [0, x, y] => Some(Key::Click(*x, *y)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    Some((key, end + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys() {
+        let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[6~\x1b[I\x1b[".to_vec();
+        let k = parse_keys(&mut b);
+        assert_eq!(
+            k,
+            vec![
+                Key::Char('j'),
+                Key::Down,
+                Key::WheelDown,
+                Key::Click(10, 2),
+                Key::PageDown,
+                Key::FocusIn
+            ]
+        );
+        assert_eq!(b, b"\x1b[");
+
+        let mut b = b"\x1b_Gi=5;OK\x1b\\\x1b_Gi=99,p=1;ENOENT: image not found\x1b\\".to_vec();
+        assert_eq!(parse_keys(&mut b), vec![Key::ImageGone(99)]);
+    }
+
+    #[test]
+    fn replies() {
+        let r = parse_replies(b"\x1b]11;rgb:ffff/8080/0000\x1b\\\x1b[6;34;16t\x1b[?62;22c");
+        assert_eq!(r.bg, Some([255, 128, 0]));
+        assert_eq!(r.cell, Some((16, 34)));
+        assert!(has_da1(b"\x1b[?62;22c"));
+    }
+}

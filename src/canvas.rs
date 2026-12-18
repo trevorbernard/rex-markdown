@@ -1,0 +1,190 @@
+pub type Rgb = [u8; 3];
+pub type Rgba = [u8; 4];
+
+pub fn opaque(c: Rgb) -> Rgba {
+    [c[0], c[1], c[2], 255]
+}
+
+/// A horizontal strip of the document, `y0` pixels from its top, in straight
+/// (non-premultiplied) RGBA. Transparent where nothing is drawn unless `bg` is set.
+pub struct Canvas {
+    pub w: i32,
+    pub h: i32,
+    pub y0: i32,
+    pub data: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn new(w: u32, h: u32, y0: i32, bg: Option<Rgb>) -> Self {
+        let px = bg.map_or([0; 4], opaque);
+        let data = px.repeat((w * h) as usize);
+        Canvas {
+            w: w as i32,
+            h: h as i32,
+            y0,
+            data,
+        }
+    }
+
+    /// Composites `c` with opacity `a` (0..=255) over the pixel at document coordinates.
+    #[inline]
+    pub fn blend(&mut self, x: i32, y: i32, c: Rgb, a: u8) {
+        let y = y - self.y0;
+        if a == 0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let i = ((y * self.w + x) * 4) as usize;
+        let px = &mut self.data[i..i + 4];
+        let (sa, da) = (a as u32, px[3] as u32);
+        if sa == 255 || da == 0 {
+            px.copy_from_slice(&[c[0], c[1], c[2], a]);
+            return;
+        }
+        if da == 255 {
+            for k in 0..3 {
+                px[k] = ((c[k] as u32 * sa + px[k] as u32 * (255 - sa) + 127) / 255) as u8;
+            }
+            return;
+        }
+        // General "over": out_a = sa + da(1 - sa), colours weighted by contribution.
+        let dw = da * (255 - sa) / 255;
+        let oa = sa + dw;
+        for k in 0..3 {
+            px[k] = ((c[k] as u32 * sa + px[k] as u32 * dw + oa / 2) / oa) as u8;
+        }
+        px[3] = oa as u8;
+    }
+
+    #[inline]
+    fn cover(&mut self, x: i32, y: i32, c: Rgba, cov: f32) {
+        self.blend(x, y, [c[0], c[1], c[2]], (cov * c[3] as f32) as u8);
+    }
+
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+        self.round_rect(x, y, w, h, 0.0, c);
+    }
+
+    /// Anti-aliased rounded rectangle, clipped to the strip.
+    pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
+        self.shape(x, y, w, h, |px, py| rr_cov(px, py, x, y, w, h, r), c);
+    }
+
+    /// Outline of a rounded square of side `s`, `t` pixels thick, drawn inside its bounds.
+    pub fn square_stroke(&mut self, x: f32, y: f32, s: f32, r: f32, t: f32, c: Rgba) {
+        let (i, is, ir) = (t, s - 2.0 * t, (r - t).max(0.0));
+        let cov = |px, py| {
+            rr_cov(px, py, x, y, s, s, r) * (1.0 - rr_cov(px, py, x + i, y + i, is, is, ir))
+        };
+        self.shape(x, y, s, s, cov, c);
+    }
+
+    fn shape(&mut self, x: f32, y: f32, w: f32, h: f32, cov: impl Fn(f32, f32) -> f32, c: Rgba) {
+        let y_lo = (y.floor() as i32).max(self.y0);
+        let y_hi = ((y + h).ceil() as i32).min(self.y0 + self.h);
+        let x_lo = (x.floor() as i32).max(0);
+        let x_hi = ((x + w).ceil() as i32).min(self.w);
+        for py in y_lo..y_hi {
+            for px in x_lo..x_hi {
+                self.cover(px, py, c, cov(px as f32 + 0.5, py as f32 + 0.5));
+            }
+        }
+    }
+
+    /// Anti-aliased line segment of thickness `t` with round caps.
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, c: Rgba) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        let half = t / 2.0;
+        let (bx, by) = (x0.min(x1) - half, y0.min(y1) - half);
+        let (bw, bh) = ((x1 - x0).abs() + t, (y1 - y0).abs() + t);
+        let cov = |cx: f32, cy: f32| {
+            let s = (((cx - x0) * dx + (cy - y0) * dy) / len2).clamp(0.0, 1.0);
+            let (ex, ey) = (cx - (x0 + s * dx), cy - (y0 + s * dy));
+            edge(half - (ex * ex + ey * ey).sqrt())
+        };
+        self.shape(bx, by, bw, bh, cov, c);
+    }
+
+    /// Draws a straight RGBA image with its top-left at (x, y).
+    pub fn image(&mut self, x: i32, y: i32, img: &image::RgbaImage) {
+        let (w, h) = (img.width() as i32, img.height() as i32);
+        let y_lo = y.max(self.y0);
+        let y_hi = (y + h).min(self.y0 + self.h);
+        for py in y_lo..y_hi {
+            for ix in 0..w {
+                let p = img.get_pixel(ix as u32, (py - y) as u32).0;
+                self.blend(x + ix, py, [p[0], p[1], p[2]], p[3]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn edge(d: f32) -> f32 {
+    (d + 0.5).clamp(0.0, 1.0)
+}
+
+/// Coverage of the pixel centred at (cx, cy) by a rounded rectangle.
+#[inline]
+fn rr_cov(cx: f32, cy: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    if w <= 0.0 || h <= 0.0 {
+        return 0.0;
+    }
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut cov = edge(cx - x) * edge(x + w - cx) * edge(cy - y) * edge(y + h - cy);
+    if r > 0.0 {
+        let dx = (x + r - cx).max(cx - (x + w - r)).max(0.0);
+        let dy = (y + r - cy).max(cy - (y + h - r)).max(0.0);
+        if dx > 0.0 && dy > 0.0 {
+            cov = cov.min(edge(r - (dx * dx + dy * dy).sqrt()));
+        }
+    }
+    cov
+}
+
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+}
+
+pub fn luma(c: Rgb) -> f32 {
+    (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32) / 255.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_clips_to_strip() {
+        let mut c = Canvas::new(4, 2, 10, Some([0, 0, 0]));
+        c.fill_rect(0.0, 0.0, 4.0, 11.0, [255, 0, 0, 255]);
+        assert_eq!(&c.data[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&c.data[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blend_over_opaque() {
+        let mut c = Canvas::new(1, 1, 0, Some([0, 0, 0]));
+        c.blend(0, 0, [255, 255, 255], 128);
+        assert_eq!(c.data, vec![128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn blend_over_transparent_keeps_colour() {
+        let mut c = Canvas::new(1, 1, 0, None);
+        c.blend(0, 0, [200, 100, 50], 64);
+        assert_eq!(c.data, vec![200, 100, 50, 64]);
+        c.blend(0, 0, [200, 100, 50], 64);
+        assert_eq!(&c.data[..3], &[200, 100, 50]);
+        assert!(c.data[3] > 64 && c.data[3] < 128);
+    }
+
+    #[test]
+    fn stroke_leaves_centre_empty() {
+        let mut c = Canvas::new(10, 10, 0, None);
+        c.square_stroke(0.0, 0.0, 10.0, 2.0, 1.0, [255, 255, 255, 255]);
+        assert_eq!(c.data[(5 * 10 + 5) * 4 + 3], 0);
+        assert_eq!(c.data[(5 * 10) * 4 + 3], 255);
+    }
+}

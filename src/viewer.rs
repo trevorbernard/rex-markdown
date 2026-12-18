@@ -1,0 +1,722 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::canvas::Canvas;
+use crate::doc::{self, Doc};
+use crate::kitty;
+use crate::layout::{self, Fonts, ImageCache, Layout};
+use crate::rex::{self, Control, Resume};
+use crate::term::{Key, Size, Tty};
+use crate::theme::{Config, Theme};
+
+const TILE: u32 = 512;
+const POLL: Duration = Duration::from_millis(250);
+/// How long the pane size must hold still before the page is laid out again.
+const SETTLE: Duration = Duration::from_millis(60);
+
+pub struct Opts {
+    pub file: Option<PathBuf>,
+    pub follow: Option<PathBuf>,
+    pub at: Option<f32>,
+}
+
+enum Source {
+    File {
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+    },
+    Stdin,
+}
+
+struct Viewer {
+    tty: Tty,
+    fonts: Fonts,
+    images: ImageCache,
+    theme: Theme,
+    cell_fallback: Option<(u16, u16)>,
+    size: Size,
+    source: Source,
+    src: String,
+    doc: Doc,
+    layout: Layout,
+    zoom: f32,
+    scroll: f32,
+    tiles: HashMap<u32, u32>,
+    placed: HashSet<u32>,
+    /// Tiles of a replaced layout, freed once the new ones are placed.
+    stale: Vec<u32>,
+    /// Width and base size the current layout was made for.
+    laid: (u32, f32),
+    relayout_at: Option<Instant>,
+    /// Row the status line was last drawn on.
+    status_row: u16,
+    next_id: u32,
+    history: Vec<(PathBuf, f32)>,
+    focused: bool,
+    done_reported: bool,
+    msg: Option<(String, Instant)>,
+    control: Option<(Control, Option<SystemTime>)>,
+    resume: Option<Resume>,
+    resume_at: Option<Instant>,
+    out: Vec<u8>,
+    dirty: bool,
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn read_source(file: Option<&Path>) -> io::Result<(Source, String)> {
+    match file {
+        Some(p) if p != Path::new("-") => {
+            let path = std::fs::canonicalize(p)?;
+            let src = std::fs::read_to_string(&path)?;
+            Ok((
+                Source::File {
+                    mtime: mtime(&path),
+                    path,
+                },
+                src,
+            ))
+        }
+        _ => Ok((Source::Stdin, io::read_to_string(io::stdin())?)),
+    }
+}
+
+pub fn run(opts: Opts) -> io::Result<()> {
+    let control = opts
+        .follow
+        .as_ref()
+        .map(|t| (Control { target: t.clone() }, mtime(t)));
+    let file = control
+        .as_ref()
+        .and_then(|(c, _)| c.read_target())
+        .filter(|p| p.is_file())
+        .or(opts.file.clone());
+    let (source, src) = read_source(file.as_deref())?;
+    let mut tty = Tty::open()?;
+    tty.wake_on_resize();
+    let replies = tty.query();
+    let config = Config::load();
+    let theme = config.theme(replies.fg, replies.bg);
+    let size = tty.size(replies.cell);
+    let fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
+    let doc = doc::parse(&src);
+    let mut v = Viewer {
+        tty,
+        fonts,
+        images: ImageCache::new(),
+        theme,
+        cell_fallback: replies.cell,
+        size,
+        source,
+        src,
+        doc,
+        layout: Layout::empty(),
+        zoom: config.scale,
+        scroll: 0.0,
+        tiles: HashMap::new(),
+        placed: HashSet::new(),
+        stale: Vec::new(),
+        laid: (0, 0.0),
+        relayout_at: None,
+        status_row: 0,
+        next_id: (std::process::id() & 0xffff) << 12 | 1,
+        history: Vec::new(),
+        focused: opts.follow.is_none(),
+        done_reported: false,
+        msg: None,
+        control,
+        resume: Resume::from_env(),
+        resume_at: None,
+        out: Vec::new(),
+        dirty: true,
+    };
+    if let Some((c, _)) = &v.control {
+        c.register();
+    }
+    v.out
+        .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J");
+    v.relayout();
+    if let Some(at) = opts.at {
+        v.scroll = at.clamp(0.0, 1.0) * v.max_scroll();
+    }
+    v.announce();
+    let result = v.event_loop();
+    v.shutdown();
+    result
+}
+
+impl Viewer {
+    fn area_h(&self) -> u32 {
+        (self.size.rows as u32 - 1) * self.size.ch as u32
+    }
+
+    fn width(&self) -> u32 {
+        self.size.cols as u32 * self.size.cw as u32
+    }
+
+    fn doc_h(&self) -> u32 {
+        (self.layout.height.ceil() as u32).max(self.area_h())
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.doc_h() - self.area_h()) as f32
+    }
+
+    fn base(&self) -> f32 {
+        (self.size.ch as f32 * 0.8 * self.zoom).max(6.0)
+    }
+
+    fn name(&self) -> String {
+        match &self.source {
+            Source::File { path, .. } => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Source::Stdin => "stdin".into(),
+        }
+    }
+
+    fn dir(&self) -> PathBuf {
+        match &self.source {
+            Source::File { path, .. } => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            Source::Stdin => std::env::current_dir().unwrap_or_default(),
+        }
+    }
+
+    fn flash(&mut self, m: impl Into<String>) {
+        self.msg = Some((m.into(), Instant::now()));
+        self.dirty = true;
+    }
+
+    fn free_tiles(&mut self) {
+        self.stale.extend(self.tiles.drain().map(|(_, id)| id));
+        self.placed.clear();
+    }
+
+    fn relayout(&mut self) {
+        let frac = if self.max_scroll() > 0.0 {
+            self.scroll / self.max_scroll()
+        } else {
+            0.0
+        };
+        self.free_tiles();
+        let dir = self.dir();
+        let (base, width) = (self.base(), self.width());
+        self.laid = (width, base);
+        self.layout = layout::layout(
+            &self.doc,
+            &mut self.fonts,
+            &mut self.images,
+            &dir,
+            self.theme,
+            width,
+            base,
+        );
+        self.scroll = (frac * self.max_scroll()).round();
+        self.dirty = true;
+    }
+
+    /// After a resize: a page with a transparent background whose column
+    /// geometry is unchanged keeps its tiles, merely shifted; else relayout.
+    fn resized(&mut self) {
+        let (base, width) = (self.base(), self.width());
+        if self.theme.bg.is_none() && base == self.laid.1 {
+            let probe = layout::layout(
+                &Doc::default(),
+                &mut self.fonts,
+                &mut self.images,
+                Path::new("."),
+                self.theme,
+                width,
+                base,
+            );
+            if self.layout.same_geometry(&probe) {
+                self.set_scroll(self.scroll);
+                return;
+            }
+        }
+        self.relayout();
+    }
+
+    fn set_scroll(&mut self, s: f32) {
+        let s = s.clamp(0.0, self.max_scroll()).round();
+        if s != self.scroll {
+            self.scroll = s;
+            self.dirty = true;
+            self.resume_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    fn announce(&mut self) {
+        let name = self.name();
+        rex::title(&mut self.out, &name);
+        rex::status(&mut self.out, "idle", &name);
+        self.report_resume();
+    }
+
+    fn report_resume(&mut self) {
+        let (Some(r), Source::File { path, .. }) = (&self.resume, &self.source) else {
+            return;
+        };
+        let frac = if self.max_scroll() > 0.0 {
+            self.scroll / self.max_scroll()
+        } else {
+            0.0
+        };
+        let mut argv = vec![
+            rex::APP.to_string(),
+            path.display().to_string(),
+            "--at".into(),
+            format!("{frac:.4}"),
+        ];
+        if let Some((c, _)) = &self.control {
+            argv.extend(["--follow".into(), c.target.display().to_string()]);
+        }
+        let cwd = std::env::current_dir().ok();
+        r.set(&mut self.out, &argv, cwd.as_deref());
+    }
+
+    fn ensure_tile(&mut self, t: u32) -> u32 {
+        if let Some(id) = self.tiles.get(&t) {
+            return *id;
+        }
+        let w = self.laid.0;
+        let top = t * TILE;
+        let h = TILE.min(self.doc_h() - top);
+        let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
+        self.layout.draw(&mut self.fonts, &mut canvas);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        self.tiles.insert(t, id);
+        id
+    }
+
+    /// How far the current layout must move right to sit centred in the pane.
+    fn shift(&self) -> i32 {
+        let (col, left) = (self.layout.column, self.layout.left);
+        ((self.width() as f32 - col) / 2.0).max(0.0).round() as i32 - left as i32
+    }
+
+    fn visible(&self) -> std::ops::RangeInclusive<u32> {
+        let top = self.scroll as u32;
+        top / TILE..=(top + self.area_h() - 1).min(self.doc_h() - 1) / TILE
+    }
+
+    fn frame(&mut self) {
+        self.out.extend_from_slice(b"\x1b[?2026h");
+        let (top, area) = (self.scroll as u32, self.area_h());
+        let cell = (self.size.cw as u32, self.size.ch as u32);
+        // Tiles from a narrower or wider pane are shifted so the column stays put.
+        let dx = self.shift();
+        let (px, sx) = (dx.max(0) as u32, (-dx).max(0) as u32);
+        let sw = self.laid.0.saturating_sub(sx).min(self.width() - px);
+        let mut now = HashSet::new();
+        for t in self.visible() {
+            let id = self.ensure_tile(t);
+            let tile_top = t * TILE;
+            let vis_top = top.max(tile_top);
+            let vis_bot = (top + area).min(tile_top + TILE).min(self.doc_h());
+            if vis_bot <= vis_top || sw == 0 {
+                continue;
+            }
+            let src = [sx, vis_top - tile_top, sw, vis_bot - vis_top];
+            kitty::place(&mut self.out, id, px, vis_top - top, cell, src);
+            now.insert(t);
+        }
+        for t in self.placed.difference(&now) {
+            if let Some(id) = self.tiles.get(t) {
+                kitty::unplace(&mut self.out, *id);
+            }
+        }
+        self.placed = now;
+        for id in self.stale.drain(..) {
+            kitty::free(&mut self.out, id);
+        }
+        self.status_line();
+        self.out.extend_from_slice(b"\x1b[?2026l");
+        self.flush();
+    }
+
+    fn status_line(&mut self) {
+        let cols = self.size.cols as usize;
+        let pct = if self.max_scroll() > 0.0 {
+            (100.0 * self.scroll / self.max_scroll()).round() as u32
+        } else {
+            100
+        };
+        let msg = match &self.msg {
+            Some((m, at)) if at.elapsed() < Duration::from_secs(3) => m.clone(),
+            _ => String::new(),
+        };
+        let left = format!(" {}", self.name());
+        let right = format!("{msg}  {pct:>3}% ");
+        let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
+        let line: String = format!("{left}{}{right}", " ".repeat(pad))
+            .chars()
+            .take(cols)
+            .collect();
+        // Never ED (2J) once images exist: in Rex it deletes the image data too.
+        let rows = self.size.rows;
+        if self.status_row != 0 && self.status_row != rows {
+            let _ = write!(self.out, "\x1b[{};1H\x1b[2K", self.status_row);
+        }
+        self.status_row = rows;
+        let _ = write!(self.out, "\x1b[{rows};1H\x1b[0;2m{line}\x1b[0m");
+    }
+
+    /// Uploads one tile near the viewport, or evicts far ones. Returns true if it did work.
+    fn prefetch(&mut self) -> bool {
+        let area = self.area_h();
+        let n = self.doc_h().div_ceil(TILE);
+        let (top, doc_h) = (self.scroll as u32, self.doc_h());
+        let near = |d: u32| {
+            (top.saturating_sub(d) / TILE)..=((top + area + d).min(doc_h - 1) / TILE).min(n - 1)
+        };
+        let far = near(area * 4);
+        let evict: Vec<u32> = self
+            .tiles
+            .keys()
+            .filter(|t| !far.contains(t))
+            .copied()
+            .collect();
+        for t in &evict {
+            if let Some(id) = self.tiles.remove(t) {
+                kitty::free(&mut self.out, id);
+            }
+        }
+        let want = near(area * 2);
+        let below = (*self.visible().end()..=*want.end()).find(|t| !self.tiles.contains_key(t));
+        let above = (*want.start()..*self.visible().start())
+            .rev()
+            .find(|t| !self.tiles.contains_key(t));
+        if let Some(t) = below.or(above) {
+            self.ensure_tile(t);
+        }
+        let did = !evict.is_empty() || below.or(above).is_some();
+        self.flush();
+        did
+    }
+
+    fn flush(&mut self) {
+        if !self.out.is_empty() {
+            let _ = self.tty.file.write_all(&self.out);
+            let _ = self.tty.file.flush();
+            self.out.clear();
+        }
+    }
+
+    fn load(&mut self, path: &Path) -> io::Result<()> {
+        let (source, src) = read_source(Some(path))?;
+        self.source = source;
+        self.src = src;
+        self.doc = doc::parse(&self.src);
+        self.scroll = 0.0;
+        self.relayout();
+        self.announce();
+        Ok(())
+    }
+
+    /// Re-reads the file; if the change is off screen, scrolls to it.
+    fn reload(&mut self) {
+        let Source::File { path, .. } = &self.source else {
+            return;
+        };
+        let path = path.clone();
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if let Source::File { mtime: m, .. } = &mut self.source {
+            *m = mtime(&path);
+        }
+        if src == self.src {
+            return;
+        }
+        let diff = self
+            .src
+            .bytes()
+            .zip(src.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.src = src;
+        self.doc = doc::parse(&self.src);
+        self.relayout();
+        let block = self
+            .doc
+            .blocks
+            .iter()
+            .rposition(|(start, _)| *start <= diff)
+            .unwrap_or(0);
+        if let Some(y) = self.layout.tops.get(block).copied() {
+            let area = self.area_h() as f32;
+            if y < self.scroll || y > self.scroll + area * 0.85 {
+                self.set_scroll(y - area * 0.2);
+            }
+        }
+        self.flash("updated");
+        if !self.focused {
+            let msg = format!("Updated {}", self.name());
+            rex::status(&mut self.out, "done", &msg);
+            self.done_reported = true;
+        }
+    }
+
+    fn poll_files(&mut self) {
+        if let Some((c, seen)) = &mut self.control {
+            let m = mtime(&c.target);
+            if m != *seen {
+                *seen = m;
+                let target = c.read_target();
+                let current = match &self.source {
+                    Source::File { path, .. } => Some(path.clone()),
+                    Source::Stdin => None,
+                };
+                if let Some(t) = target.filter(|t| Some(t) != current.as_ref()) {
+                    if self.load(&t).is_ok() {
+                        self.history.clear();
+                        if !self.focused {
+                            let msg = format!("Showing {}", self.name());
+                            rex::status(&mut self.out, "done", &msg);
+                            self.done_reported = true;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if let Source::File { path, mtime: m } = &self.source
+            && mtime(path) != *m
+        {
+            self.reload();
+        }
+    }
+
+    fn follow_link(&mut self, link: usize) {
+        let Some(url) = self.doc.links.get(link).cloned() else {
+            return;
+        };
+        if let Some(anchor) = url.strip_prefix('#') {
+            match self.layout.anchors.get(anchor).copied() {
+                Some(y) => self.set_scroll(y - self.base()),
+                None => self.flash(format!("no heading #{anchor}")),
+            }
+            return;
+        }
+        if url.contains("://") || url.starts_with("mailto:") {
+            self.flash(match rex::open_url(&url) {
+                Ok(()) => format!("opening {url}"),
+                Err(e) => format!("open failed: {e}"),
+            });
+            return;
+        }
+        let (file, anchor) = url
+            .split_once('#')
+            .map_or((url.as_str(), None), |(f, a)| (f, Some(a)));
+        let path = self.dir().join(file);
+        if rex::is_markdown(&path) && path.is_file() {
+            let back = match &self.source {
+                Source::File { path, .. } => Some((path.clone(), self.scroll)),
+                Source::Stdin => None,
+            };
+            if self.load(&path).is_ok() {
+                self.history.extend(back);
+                if let Some(y) = anchor.and_then(|a| self.layout.anchors.get(a).copied()) {
+                    self.set_scroll(y - self.base());
+                }
+            }
+        } else {
+            let p = path.display().to_string();
+            self.flash(match rex::open_url(&p) {
+                Ok(()) => format!("opening {p}"),
+                Err(e) => format!("open failed: {e}"),
+            });
+        }
+    }
+
+    /// Returns false to quit.
+    fn key(&mut self, k: Key) -> bool {
+        let line = (self.base() * 1.55 * 2.0).round();
+        let page = self.area_h() as f32 * 0.9;
+        let s = self.scroll;
+        match k {
+            Key::Char('q') | Key::Ctrl('c') => return false,
+            Key::Char('j') | Key::Down | Key::Ctrl('e') | Key::Ctrl('n') => {
+                self.set_scroll(s + line)
+            }
+            Key::Char('k') | Key::Up | Key::Ctrl('y') | Key::Ctrl('p') => self.set_scroll(s - line),
+            Key::WheelDown => self.set_scroll(s + line * 1.5),
+            Key::WheelUp => self.set_scroll(s - line * 1.5),
+            Key::Char(' ') | Key::PageDown | Key::Ctrl('f') => self.set_scroll(s + page),
+            Key::Char('b') | Key::PageUp | Key::Ctrl('b') => self.set_scroll(s - page),
+            Key::Char('d') | Key::Ctrl('d') => self.set_scroll(s + page / 2.0),
+            Key::Char('u') | Key::Ctrl('u') => self.set_scroll(s - page / 2.0),
+            Key::Char('g') | Key::Home => self.set_scroll(0.0),
+            Key::Char('G') | Key::End => self.set_scroll(f32::MAX),
+            Key::Char('r') => self.reload(),
+            Key::Char('+') | Key::Char('=') => self.rezoom(self.zoom * 1.1),
+            Key::Char('-') => self.rezoom(self.zoom / 1.1),
+            Key::Char('0') => self.rezoom(1.0),
+            Key::Char('h') | Key::Backspace => {
+                if let Some((p, scroll)) = self.history.pop()
+                    && self.load(&p).is_ok()
+                {
+                    self.set_scroll(scroll);
+                }
+            }
+            Key::Click(x, y) => {
+                let px =
+                    (x.saturating_sub(1) as f32 + 0.5) * self.size.cw as f32 - self.shift() as f32;
+                let py = self.scroll + (y.saturating_sub(1) as f32 + 0.5) * self.size.ch as f32;
+                if let Some(link) = self.layout.hit(px, py) {
+                    self.follow_link(link);
+                }
+            }
+            Key::FocusIn => {
+                self.focused = true;
+                if self.done_reported {
+                    self.done_reported = false;
+                    let name = self.name();
+                    rex::status(&mut self.out, "idle", &name);
+                }
+            }
+            Key::FocusOut => self.focused = false,
+            // The terminal dropped a tile (Rex frees image data on ED, for one):
+            // forget it so the next frame uploads it again.
+            Key::ImageGone(id) => {
+                if let Some(t) = self
+                    .tiles
+                    .iter()
+                    .find_map(|(t, i)| (*i == id).then_some(*t))
+                {
+                    self.tiles.remove(&t);
+                    self.placed.remove(&t);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn rezoom(&mut self, z: f32) {
+        self.zoom = z.clamp(0.4, 4.0);
+        self.relayout();
+        self.flash(format!("zoom {:.0}%", self.zoom * 100.0));
+    }
+
+    fn event_loop(&mut self) -> io::Result<()> {
+        let mut input = Vec::new();
+        let mut last_poll = Instant::now();
+        loop {
+            if self.dirty {
+                self.frame();
+                self.dirty = false;
+            }
+            let timeout = if self.prefetch() {
+                Duration::ZERO
+            } else {
+                self.relayout_at.map_or(POLL, |t| {
+                    t.saturating_duration_since(Instant::now()).min(POLL)
+                })
+            };
+            if self.tty.wait(timeout) {
+                self.tty.read_some(&mut input)?;
+                for k in crate::term::parse_keys(&mut input) {
+                    if !self.key(k) {
+                        return Ok(());
+                    }
+                    self.dirty = true;
+                }
+            }
+            let size = self.tty.size(self.cell_fallback);
+            // On a resize the old tiles are re-placed at once, shifted to stay centred;
+            // once the size holds still, `resized` relayouts only if the geometry changed.
+            if size != self.size {
+                self.size = size;
+                self.dirty = true;
+                self.relayout_at = Some(Instant::now() + SETTLE);
+            }
+            if self.relayout_at.is_some_and(|t| Instant::now() >= t) {
+                self.relayout_at = None;
+                if self.laid != (self.width(), self.base()) {
+                    self.resized();
+                }
+            }
+            if last_poll.elapsed() >= POLL {
+                last_poll = Instant::now();
+                self.poll_files();
+                if self
+                    .msg
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(3))
+                {
+                    self.msg = None;
+                    self.dirty = true;
+                }
+            }
+            if self.resume_at.is_some_and(|t| Instant::now() >= t) {
+                self.resume_at = None;
+                self.report_resume();
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.free_tiles();
+        for id in self.stale.drain(..) {
+            kitty::free(&mut self.out, id);
+        }
+        rex::status_clear(&mut self.out);
+        if let Some(r) = &self.resume {
+            r.clear(&mut self.out);
+        }
+        self.out
+            .extend_from_slice(b"\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+        self.flush();
+        if let Some((c, _)) = &self.control {
+            c.unregister();
+        }
+    }
+}
+
+/// Renders the whole document to a PNG, for checking output without a terminal.
+pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()> {
+    let (source, src) = read_source(file)?;
+    let dir = match &source {
+        Source::File { path, .. } => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        Source::Stdin => std::env::current_dir()?,
+    };
+    let t0 = Instant::now();
+    let config = Config::load();
+    let mut fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
+    let t1 = Instant::now();
+    let doc = doc::parse(&src);
+    let theme = config.theme(None, None);
+    let layout = layout::layout(
+        &doc,
+        &mut fonts,
+        &mut ImageCache::new(),
+        &dir,
+        theme,
+        width,
+        28.0,
+    );
+    let t2 = Instant::now();
+    let h = layout.height.ceil() as u32;
+    let mut canvas = Canvas::new(width, h, 0, theme.bg);
+    layout.draw(&mut fonts, &mut canvas);
+    let t3 = Instant::now();
+    eprintln!(
+        "fonts {:?} layout {:?} raster {:?} ({width}x{h})",
+        t1 - t0,
+        t2 - t1,
+        t3 - t2
+    );
+    image::RgbaImage::from_raw(width, h, canvas.data)
+        .ok_or_else(|| io::Error::other("bad canvas"))?
+        .save(out)
+        .map_err(io::Error::other)
+}

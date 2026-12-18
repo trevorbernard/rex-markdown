@@ -1,0 +1,11 @@
+{
+  "name": "rex-markdown",
+  "owner": { "name": "Trevor Bernard" },
+  "plugins": [
+    {
+      "name": "rex-markdown",
+      "description": "Render markdown Claude writes in a Rex viewer pane",
+      "source": "./claude"
+    }
+  ]
+}
