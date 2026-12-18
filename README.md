@@ -127,7 +127,8 @@ Configure it in `~/.config/rex-markdown/config` (or `$REX_MARKDOWN_CONFIG`):
 
 ```ini
 theme = catppuccin-macchiato # also: catppuccin-latte, -frappe, -mocha (or just
-                             # latte, frappe, macchiato, mocha), or terminal
+                             # latte, frappe, macchiato, mocha), claude-light,
+                             # claude-dark, or terminal
 background = transparent    # or: theme (its base colour), terminal, #24273a
 # any colour of the theme can be overridden:
 foreground = #cad3f5
@@ -151,6 +152,11 @@ animate = true              # type edited text in after a reload
 A transparent background turns opaque on its own when the theme and the
 terminal disagree (a light theme on a dark terminal, or the reverse), so text
 stays readable.
+
+`claude-light` (ivory and ink) and `claude-dark` (warm charcoal) follow Claude
+Docs and draw their own page (`background = theme`) unless told otherwise. They
+also set Literata headings at regular weight and `density = 0.8`,
+unless the config sets `heading_font`, `heading_weight` or `density` itself.
 
 `theme = terminal` derives every colour from the terminal's own foreground and
 background instead, so the page matches any terminal theme, light or dark.

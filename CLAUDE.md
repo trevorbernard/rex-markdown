@@ -12,7 +12,7 @@ Markdown viewer: markdown → own layout → raster → kitty graphics. Rust, si
 - `watch.rs` — inotify on the document's and control file's directories (CLOSE_WRITE, MOVED_TO: finished writes and rename-saves); the event loop polls its fd with the tty and checks mtimes when it fires. The 250ms poll stays as the fallback (non-Linux, writers that keep the file open).
 - `reveal.rs` — the typing reveal after a reload: rows of blocks changed by this save, minus rows identical to the old layout at the same place (an edited row keeps its common prefix), typed at ~600 chars/s within 0.12–1s. Pixels upload once; each 16ms frame places each tile as horizontal bands (placement ids p=1..n) with the typed row cut by a narrower source rect.
 - `canvas.rs` — straight-alpha RGBA strip with AA rounded rects/strokes/lines and "over" compositing. Transparent by default.
-- `theme.rs` — `Config` (key = value file) → `Theme`: a named palette (Catppuccin flavours; default Macchiato) or `terminal` (derived from the OSC 10/11 colours), then per-key overrides. Fills are fg at low alpha so they suit any background.
+- `theme.rs` — `Config` (key = value file) → `Theme`: a named palette (Catppuccin flavours, default Macchiato; claude-light/dark, which also carry Literata headings and density 0.8) or `terminal` (derived from the OSC 10/11 colours), then per-key overrides. Fills are fg at low alpha so they suit any background.
 - `kitty.rs` — transmit (f=32, zlib, 4096-byte chunks, q=2), place with source rect, unplace, free.
 - `viewer.rs` — event loop. Document split into 512px tiles, uploaded lazily (visible first, then ±2 viewports prefetched, freed beyond 4). Scrolling only re-places tiles (same image+placement id moves it) inside synchronized update. Resizes (SIGWINCH wakes the poll) re-place the old tiles at once, shifted so the column stays centred; after 60ms of stable size it relayouts only if the column or used breakout width changed (else the tiles stay). Replaced tiles are freed in the same synchronized frame that places the new ones. Never send ED (`2J`) once images exist: Rex frees the image data on it. Placements use q=1 so the terminal reports ENOENT for a lost image; the viewer then forgets that tile and re-uploads it on the next frame. Relayouts retire tiles rather than free them: a redrawn tile whose pixel hash matches the retired one keeps its image, so a reload only re-sends changed strips; retired tiles are freed when replaced or evicted. Polls file mtime and the `--follow` control file every 250ms as a fallback to `watch.rs`.
 - `term.rs` — raw /dev/tty, winsize (cell px from TIOCGWINSZ, else CSI 16 t; at startup in Rex, waits ≤1s past a new pane's placeholder 80×24@8×16px), OSC 10/11 colour query terminated by DA1, key/mouse/focus parsing.
@@ -22,7 +22,7 @@ Markdown viewer: markdown → own layout → raster → kitty graphics. Rust, si
 
 - `claude/` — Claude Code plugin (hook + `/md` skill); `.claude-plugin/marketplace.json` at the root points at it.
 - `rex/markdown.lua` — Rex action `markdown_open` and the resume trust rule.
-- `nix/fonts.nix` — the bundled font dir.
+- `nix/fonts.nix` — the bundled font dir (Inter, JetBrains Mono, Literata, Noto Color Emoji).
 
 ## Commands
 

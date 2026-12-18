@@ -70,7 +70,25 @@ struct Palette {
     alerts: [Rgb; 5],
     /// Sky, lavender, pink: the rest of the syntax colours.
     extra: [Rgb; 3],
+    /// Type the theme is designed with, used unless the config sets it.
+    typography: Option<Typography>,
+    /// Drawn on its own page by default: its look depends on it, and not
+    /// every terminal reports its background to detect a clash with.
+    opaque: bool,
 }
+
+struct Typography {
+    heading_font: &'static str,
+    heading_weight: u16,
+    density: f32,
+}
+
+/// The Claude themes' type: serif headings at regular weight, open leading.
+const CLAUDE_TYPE: Typography = Typography {
+    heading_font: "Literata",
+    heading_weight: 400,
+    density: 0.8,
+};
 
 const fn hex(v: u32) -> Rgb {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
@@ -78,9 +96,11 @@ const fn hex(v: u32) -> Rgb {
 
 /// Catppuccin flavours: base, text, overlay2, blue, peach; alerts are blue,
 /// green, mauve, yellow, red.
-const PALETTES: [Palette; 4] = [
+const PALETTES: [Palette; 6] = [
     Palette {
         name: "catppuccin-latte",
+        typography: None,
+        opaque: false,
         extra: [hex(0x04a5e5), hex(0x7287fd), hex(0xea76cb)],
         base: hex(0xeff1f5),
         text: hex(0x4c4f69),
@@ -97,6 +117,8 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-frappe",
+        typography: None,
+        opaque: false,
         extra: [hex(0x99d1db), hex(0xbabbf1), hex(0xf4b8e4)],
         base: hex(0x303446),
         text: hex(0xc6d0f5),
@@ -113,6 +135,8 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-macchiato",
+        typography: None,
+        opaque: false,
         extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
         base: hex(0x24273a),
         text: hex(0xcad3f5),
@@ -129,6 +153,8 @@ const PALETTES: [Palette; 4] = [
     },
     Palette {
         name: "catppuccin-mocha",
+        typography: None,
+        opaque: false,
         extra: [hex(0x89dceb), hex(0xb4befe), hex(0xf5c2e7)],
         base: hex(0x1e1e2e),
         text: hex(0xcdd6f4),
@@ -141,6 +167,44 @@ const PALETTES: [Palette; 4] = [
             hex(0xcba6f7),
             hex(0xf9e2af),
             hex(0xf38ba8),
+        ],
+    },
+    // Anthropic's ivory and ink, with Latte's accents.
+    Palette {
+        name: "claude-light",
+        typography: Some(CLAUDE_TYPE),
+        opaque: true,
+        extra: [hex(0x04a5e5), hex(0x7287fd), hex(0xea76cb)],
+        base: hex(0xfaf9f5),
+        text: hex(0x141413),
+        muted: hex(0x73726c),
+        link: hex(0x1e66f5),
+        code: hex(0xfe640b),
+        alerts: [
+            hex(0x1e66f5),
+            hex(0x40a02b),
+            hex(0x8839ef),
+            hex(0xdf8e1d),
+            hex(0xd20f39),
+        ],
+    },
+    // Claude's warm charcoal and ivory, with Macchiato's accents.
+    Palette {
+        name: "claude-dark",
+        typography: Some(CLAUDE_TYPE),
+        opaque: true,
+        extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
+        base: hex(0x262624),
+        text: hex(0xece9e1),
+        muted: hex(0x9a988f),
+        link: hex(0x8aadf4),
+        code: hex(0xf5a97f),
+        alerts: [
+            hex(0x8aadf4),
+            hex(0xa6da95),
+            hex(0xc6a0f6),
+            hex(0xeed49f),
+            hex(0xed8796),
         ],
     },
 ];
@@ -287,18 +351,25 @@ impl Config {
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.clone())
         };
+        let typo = get("theme")
+            .as_deref()
+            .and_then(palette)
+            .and_then(|p| p.typography.as_ref());
         Config {
             font: get("font").filter(|s| !s.is_empty()),
             mono_font: get("mono_font").filter(|s| !s.is_empty()),
-            heading_font: get("heading_font").filter(|s| !s.is_empty()),
+            heading_font: get("heading_font")
+                .or(typo.map(|t| t.heading_font.to_string()))
+                .filter(|s| !s.is_empty()),
             heading_weight: get("heading_weight")
                 .and_then(|w| weight(&w))
+                .or(typo.map(|t| t.heading_weight))
                 .unwrap_or(600),
             scale: get("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
             density: get("density")
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|d| d.is_finite())
-                .map_or(1.0, |d| d.clamp(0.5, 2.0)),
+                .map_or(typo.map_or(1.0, |t| t.density), |d| d.clamp(0.5, 2.0)),
             animate: !matches!(
                 get("animate").as_deref(),
                 Some("false" | "off" | "no" | "0")
@@ -329,7 +400,10 @@ impl Config {
     /// terminal's reported colours) plus overrides.
     pub fn theme(&self, term_fg: Option<Rgb>, term_bg: Option<Rgb>) -> Theme {
         let pal = palette(self.value("theme").unwrap_or(DEFAULT_THEME));
-        let background = self.value("background").unwrap_or("transparent");
+        let background = self.value("background").unwrap_or(match pal {
+            Some(p) if p.opaque => "theme",
+            _ => "transparent",
+        });
         let base = pal.map(|p| p.base);
         let page = parse_color(background)
             .map(|c| [c[0], c[1], c[2]])
@@ -441,6 +515,21 @@ mod tests {
         assert_eq!(t.page, hex(0x24273a));
         assert_eq!(t.fg, hex(0xcad3f5));
         assert_eq!(t.alerts[4], hex(0xed8796));
+    }
+
+    #[test]
+    fn claude_themes() {
+        let c = Config::parse("theme = claude-light");
+        assert_eq!(c.heading_font.as_deref(), Some("Literata"));
+        assert_eq!((c.heading_weight, c.density), (400, 0.8));
+        let t = c.theme(None, None);
+        assert_eq!((t.fg, t.page), ([0x14, 0x14, 0x13], [0xfa, 0xf9, 0xf5]));
+        assert_eq!(t.bg, Some([0xfa, 0xf9, 0xf5]));
+        let t = Config::parse("theme = claude-dark\nbackground = transparent").theme(None, None);
+        assert_eq!(t.bg, None);
+        let c = Config::parse("theme = claude-dark\nheading_font = Inter\ndensity = 1");
+        assert_eq!((c.heading_font.as_deref(), c.density), (Some("Inter"), 1.0));
+        assert_eq!(Config::parse("").heading_font, None);
     }
 
     #[test]
