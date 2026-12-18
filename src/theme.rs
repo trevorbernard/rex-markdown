@@ -147,6 +147,8 @@ pub struct Config {
     pub density: f32,
     /// `width = full | fixed | N` (characters); full by default.
     pub chars: f32,
+    /// Edited text types itself in after a reload (`animate = false` turns it off).
+    pub animate: bool,
     pub full: bool,
     values: Vec<(String, String)>,
 }
@@ -240,6 +242,10 @@ impl Config {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|d| d.is_finite())
                 .map_or(1.0, |d| d.clamp(0.5, 2.0)),
+            animate: !matches!(
+                get("animate").as_deref(),
+                Some("false" | "off" | "no" | "0")
+            ),
             chars: get("width")
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|n| n.is_finite())

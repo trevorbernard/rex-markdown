@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -9,12 +10,16 @@ use crate::doc::{self, Doc};
 use crate::kitty;
 use crate::layout::{self, Changes, Fonts, ImageCache, Layout};
 use crate::outline::{self, Outline};
+use crate::reveal::Reveal;
 use crate::rex::{self, Control, Resume};
 use crate::term::{self, Key, Size, Tty};
 use crate::theme::{Config, Theme};
+use crate::watch::Watch;
 
 const TILE: u32 = 512;
 const POLL: Duration = Duration::from_millis(250);
+/// Frame interval while text types in.
+const FRAME: Duration = Duration::from_millis(16);
 /// How long the pane size must hold still before the page is laid out again.
 const SETTLE: Duration = Duration::from_millis(60);
 
@@ -44,8 +49,16 @@ struct Viewer {
     doc: Doc,
     layout: Layout,
     zoom: f32,
+    animate: bool,
+    /// The typing reveal in progress, and how many placements each tile has.
+    reveal: Option<Reveal>,
+    parts: HashMap<u32, u32>,
     scroll: f32,
     tiles: HashMap<u32, u32>,
+    /// Hash of each uploaded tile's pixels, by image id.
+    hashes: HashMap<u32, u64>,
+    /// Tiles of the previous layout, reused where their pixels are unchanged.
+    retired: HashMap<u32, u32>,
     placed: HashSet<u32>,
     /// Tiles of a replaced layout, freed once the new ones are placed.
     stale: Vec<u32>,
@@ -68,6 +81,7 @@ struct Viewer {
     /// Block sources as last seen, and what changed since.
     baseline: Vec<String>,
     changes: Changes,
+    watch: Watch,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -124,8 +138,13 @@ pub fn run(opts: Opts) -> io::Result<()> {
         doc,
         layout: Layout::empty(),
         zoom: config.scale,
+        animate: config.animate,
+        reveal: None,
+        parts: HashMap::new(),
         scroll: 0.0,
         tiles: HashMap::new(),
+        hashes: HashMap::new(),
+        retired: HashMap::new(),
         placed: HashSet::new(),
         stale: Vec::new(),
         laid: (0, 0.0),
@@ -144,7 +163,9 @@ pub fn run(opts: Opts) -> io::Result<()> {
         outline: Outline::new(first_id, first_id + 1),
         baseline,
         changes: Changes::default(),
+        watch: Watch::new(),
     };
+    v.rewatch();
     if let Some((c, _)) = &v.control {
         c.register();
     }
@@ -203,9 +224,33 @@ impl Viewer {
         self.dirty = true;
     }
 
-    fn free_tiles(&mut self) {
-        self.stale.extend(self.tiles.drain().map(|(_, id)| id));
-        self.placed.clear();
+    /// Sets aside the current tiles: redrawing a tile reuses the old image if
+    /// its pixels come out the same. The rest are freed when replaced or evicted.
+    fn retire_tiles(&mut self) {
+        for (t, id) in self.tiles.drain() {
+            if let Some(old) = self.retired.insert(t, id) {
+                self.stale.push(old);
+            }
+        }
+    }
+
+    fn free_image(&mut self, id: u32) {
+        self.hashes.remove(&id);
+        kitty::free(&mut self.out, id);
+    }
+
+    /// Watches the document's directory and the control file's.
+    fn rewatch(&mut self) {
+        let doc = match &self.source {
+            Source::File { path, .. } => path.parent().map(Path::to_path_buf),
+            Source::Stdin => None,
+        };
+        let ctl = self
+            .control
+            .as_ref()
+            .and_then(|(c, _)| c.target.parent().map(Path::to_path_buf));
+        let dirs: Vec<&Path> = doc.iter().chain(&ctl).map(PathBuf::as_path).collect();
+        self.watch.set(&dirs);
     }
 
     fn relayout(&mut self) {
@@ -214,7 +259,8 @@ impl Viewer {
         } else {
             0.0
         };
-        self.free_tiles();
+        self.retire_tiles();
+        self.reveal = None;
         let dir = self.dir();
         let (base, width) = (self.base(), self.width());
         self.laid = (width, base);
@@ -304,9 +350,20 @@ impl Viewer {
         let h = TILE.min(self.doc_h() - top);
         let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
         self.layout.draw(&mut self.fonts, &mut canvas);
+        let mut hasher = DefaultHasher::new();
+        (w, h, &canvas.data).hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some(old) = self.retired.remove(&t) {
+            if self.hashes.get(&old) == Some(&hash) {
+                self.tiles.insert(t, old);
+                return old;
+            }
+            self.stale.push(old);
+        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        self.hashes.insert(id, hash);
         self.tiles.insert(t, id);
         id
     }
@@ -339,18 +396,39 @@ impl Viewer {
             if vis_bot <= vis_top || sw == 0 {
                 continue;
             }
-            let src = [sx, vis_top - tile_top, sw, vis_bot - vis_top];
-            kitty::place(&mut self.out, id, px, vis_top - top, cell, src);
+            // While text types in, a tile shows as bands, each cut at the reveal.
+            let segments = match &self.reveal {
+                Some(r) => r.segments(vis_top, vis_bot, Instant::now()),
+                None => vec![(vis_top, vis_bot, f32::INFINITY)],
+            };
+            let mut n = 0;
+            for (y0, y1, cut) in segments {
+                let w = if cut.is_finite() {
+                    ((cut - sx as f32).max(0.0) as u32).min(sw)
+                } else {
+                    sw
+                };
+                if w == 0 || y1 <= y0 {
+                    continue;
+                }
+                n += 1;
+                let src = [sx, y0 - tile_top, w, y1 - y0];
+                kitty::place(&mut self.out, id, n, px, y0 - top, cell, src);
+            }
+            for p in n + 1..=self.parts.insert(t, n).unwrap_or(0) {
+                kitty::unplace_part(&mut self.out, id, p);
+            }
             now.insert(t);
         }
         for t in self.placed.difference(&now) {
-            if let Some(id) = self.tiles.get(t) {
+            if let Some(id) = self.tiles.get(t).or(self.retired.get(t)) {
                 kitty::unplace(&mut self.out, *id);
             }
+            self.parts.remove(t);
         }
         self.placed = now;
-        for id in self.stale.drain(..) {
-            kitty::free(&mut self.out, id);
+        for id in std::mem::take(&mut self.stale) {
+            self.free_image(id);
         }
         let geom = outline::Geom {
             width: self.width(),
@@ -415,15 +493,17 @@ impl Viewer {
             (top.saturating_sub(d) / TILE)..=((top + area + d).min(doc_h - 1) / TILE).min(n - 1)
         };
         let far = near(area * 4);
-        let evict: Vec<u32> = self
-            .tiles
-            .keys()
+        let evict: Vec<u32> = (self.tiles.keys())
+            .chain(self.retired.keys())
             .filter(|t| !far.contains(t))
             .copied()
             .collect();
         for t in &evict {
             if let Some(id) = self.tiles.remove(t) {
-                kitty::free(&mut self.out, id);
+                self.free_image(id);
+            }
+            if let Some(id) = self.retired.remove(t) {
+                self.free_image(id);
             }
         }
         let want = near(area * 2);
@@ -456,6 +536,7 @@ impl Viewer {
         self.changes = Changes::default();
         self.scroll = 0.0;
         self.relayout();
+        self.rewatch();
         self.announce();
         Ok(())
     }
@@ -481,10 +562,18 @@ impl Viewer {
             .zip(src.bytes())
             .take_while(|(a, b)| a == b)
             .count();
+        let before = diff::sources(&self.src, &self.doc);
+        let old_rows = self.animate.then(|| self.layout.text_rows(None));
         self.src = src;
         self.doc = doc::parse(&self.src);
-        self.changes = diff::changes(&self.baseline, &diff::sources(&self.src, &self.doc));
+        let after = diff::sources(&self.src, &self.doc);
+        self.changes = diff::changes(&self.baseline, &after);
         self.relayout();
+        if let Some(old) = old_rows {
+            let fresh = diff::changes(&before, &after).changed;
+            let new = self.layout.text_rows(Some(&fresh));
+            self.reveal = Reveal::new(&old, &new, self.base() * 0.5);
+        }
         let block = self
             .doc
             .blocks
@@ -644,7 +733,7 @@ impl Viewer {
             self.changes = Changes::default();
             self.layout
                 .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
-            self.free_tiles();
+            self.retire_tiles();
         }
     }
 
@@ -819,6 +908,8 @@ impl Viewer {
                     self.tiles.remove(&t);
                     self.placed.remove(&t);
                 }
+                self.hashes.remove(&id);
+                self.retired.retain(|_, i| *i != id);
             }
             _ => {}
         }
@@ -842,11 +933,22 @@ impl Viewer {
             let timeout = if self.prefetch() {
                 Duration::ZERO
             } else {
-                self.relayout_at.map_or(POLL, |t| {
-                    t.saturating_duration_since(Instant::now()).min(POLL)
+                let poll = if self.reveal.is_some() { FRAME } else { POLL };
+                self.relayout_at.map_or(poll, |t| {
+                    t.saturating_duration_since(Instant::now()).min(poll)
                 })
             };
-            if self.tty.wait(timeout) {
+            let (key, file) = self.tty.wait_with(timeout, self.watch.fd());
+            if file && self.watch.drain() {
+                self.poll_files();
+            }
+            if let Some(r) = &self.reveal {
+                if r.done(Instant::now()) {
+                    self.reveal = None;
+                }
+                self.dirty = true;
+            }
+            if key {
                 self.tty.read_some(&mut input)?;
                 for k in crate::term::parse_keys(&mut input) {
                     let moved = matches!(k, Key::Move(..));
@@ -891,9 +993,15 @@ impl Viewer {
     }
 
     fn shutdown(&mut self) {
-        self.free_tiles();
-        for id in self.stale.drain(..) {
-            kitty::free(&mut self.out, id);
+        self.retire_tiles();
+        let all: Vec<u32> = self
+            .retired
+            .drain()
+            .map(|(_, id)| id)
+            .chain(self.stale.drain(..))
+            .collect();
+        for id in all {
+            self.free_image(id);
         }
         self.outline.free(&mut self.out);
         rex::status_clear(&mut self.out);

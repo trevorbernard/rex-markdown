@@ -4,10 +4,12 @@ mod doc;
 mod kitty;
 mod layout;
 mod outline;
+mod reveal;
 mod rex;
 mod term;
 mod theme;
 mod viewer;
+mod watch;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

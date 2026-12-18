@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -63,12 +64,24 @@ impl Tty {
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {
+        self.wait_with(timeout, None).0
+    }
+
+    /// Waits for input on the tty or on `other`; reports which are readable.
+    pub fn wait_with(&self, timeout: Duration, other: Option<BorrowedFd<'_>>) -> (bool, bool) {
         let ts = Timespec {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
         };
-        let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
-        matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+        let mut fds = vec![PollFd::new(&self.file, PollFlags::IN)];
+        if let Some(fd) = &other {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        if !matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
+            return (false, false);
+        }
+        let ready = |f: &PollFd| f.revents().contains(PollFlags::IN);
+        (ready(&fds[0]), fds.get(1).is_some_and(ready))
     }
 
     pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {

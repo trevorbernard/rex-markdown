@@ -63,8 +63,11 @@ H3), marks where you are. Hover it to open the list of headings and click one
 to jump. The rail hides when the pane is too narrow to fit it beside the
 text; `t` still opens the list.
 
-**Changes.** The file live-reloads, and when an edit lands off screen the
-view jumps to it. Each top-level block (a paragraph, a whole list, a code
+**Changes.** The file live-reloads the moment it is saved (inotify on Linux;
+elsewhere it is checked every 250 ms), and only the strips of the page that
+changed are re-sent. When an edit lands off screen the view jumps to it, and
+the edited text types itself in, left to right, like a streamed reply;
+`animate = false` turns that off. Each top-level block (a paragraph, a whole list, a code
 block) that changed since you last left the pane gets a bar in the left
 gutter, and a red tick marks where blocks were removed. The status line
 counts them. If you never focus the pane, as when Claude edits a plan beside
@@ -136,6 +139,7 @@ mono_font = JetBrains Mono
 scale = 1.0                 # text size
 density = 1.0               # spacing: >1 tighter, <1 looser (0.5–2)
 width = full                # or: fixed (a 68-character column), or a column of N characters
+animate = true              # type edited text in after a reload
 ```
 
 A transparent background turns opaque on its own when the theme and the

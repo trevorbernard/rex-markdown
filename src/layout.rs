@@ -106,6 +106,17 @@ pub struct Heading {
     pub y: f32,
 }
 
+/// One laid-out line of text: its box, its text, and where each glyph
+/// (by byte offset into `text`) starts.
+pub struct TextRow {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+    pub text: String,
+    pub glyphs: Vec<(usize, f32)>,
+}
+
 /// A fenced or indented code block: its box and its text, for copying.
 pub struct CodeBlock {
     pub x: f32,
@@ -1233,6 +1244,50 @@ impl Layout {
             let h = base * 0.5;
             self.marks.push(mark(gutter(left), y - h / 2.0, h, removed));
         }
+    }
+
+    /// Each laid-out line of text, top to bottom; with `blocks`, only those of
+    /// the given top-level blocks.
+    pub fn text_rows(&self, blocks: Option<&[usize]>) -> Vec<TextRow> {
+        let ranges: Option<Vec<(f32, f32)>> = blocks.map(|bs| {
+            bs.iter()
+                .filter_map(|&b| self.extents.get(b).map(|e| (e.0, e.1)))
+                .collect()
+        });
+        let mut rows = Vec::new();
+        for (top, bottom, item) in &self.items {
+            let Item::Text { x, y, buf, .. } = item else {
+                continue;
+            };
+            if let Some(rs) = &ranges
+                && !rs
+                    .iter()
+                    .any(|(t, b)| *top >= t - 0.5 && *bottom <= b + 0.5)
+            {
+                continue;
+            }
+            for run in buf.layout_runs() {
+                let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
+                    continue;
+                };
+                let start = run.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                let end = run.glyphs.iter().map(|g| g.end).max().unwrap_or(start);
+                rows.push(TextRow {
+                    top: y + run.line_top,
+                    bottom: y + run.line_top + run.line_height,
+                    left: x + first.x,
+                    right: x + last.x + last.w,
+                    text: run.text.get(start..end).unwrap_or_default().to_string(),
+                    glyphs: run
+                        .glyphs
+                        .iter()
+                        .map(|g| (g.start - start, x + g.x))
+                        .collect(),
+                });
+            }
+        }
+        rows.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+        rows
     }
 
     /// Top of top-level block `i`.

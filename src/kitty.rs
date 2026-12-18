@@ -25,15 +25,23 @@ pub fn transmit(out: &mut Vec<u8>, id: u32, w: u32, h: u32, rgba: &[u8]) {
     }
 }
 
-/// Shows the `src` rect (x, y, w, h) of image `id` with its top-left at pixel
-/// `(px, py)` of the screen, given the cell size. Re-placing the same image and
-/// placement id moves it.
-pub fn place(out: &mut Vec<u8>, id: u32, px: u32, py: u32, cell: (u32, u32), src: [u32; 4]) {
+/// Shows the `src` rect (x, y, w, h) of image `id` as placement `p`, with its
+/// top-left at pixel `(px, py)` of the screen, given the cell size. Re-placing
+/// the same image and placement id moves it.
+pub fn place(
+    out: &mut Vec<u8>,
+    id: u32,
+    p: u32,
+    px: u32,
+    py: u32,
+    cell: (u32, u32),
+    src: [u32; 4],
+) {
     let (cw, ch) = cell;
     let [sx, sy, sw, sh] = src;
     let _ = write!(
         out,
-        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p=1,x={sx},y={sy},w={sw},h={sh},X={},Y={},C=1\x1b\\",
+        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p={p},x={sx},y={sy},w={sw},h={sh},X={},Y={},C=1\x1b\\",
         py / ch + 1,
         px / cw + 1,
         px % cw,
@@ -41,8 +49,13 @@ pub fn place(out: &mut Vec<u8>, id: u32, px: u32, py: u32, cell: (u32, u32), src
     );
 }
 
+/// Removes every placement of image `id`, keeping its data.
 pub fn unplace(out: &mut Vec<u8>, id: u32) {
-    let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id},p=1\x1b\\");
+    let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id}\x1b\\");
+}
+
+pub fn unplace_part(out: &mut Vec<u8>, id: u32, p: u32) {
+    let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id},p={p}\x1b\\");
 }
 
 /// Shows all of image `id` at pixel `(px, py)`, above the page tiles.
