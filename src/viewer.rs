@@ -705,6 +705,15 @@ impl Viewer {
                 self.outline.open = true;
                 self.outline.sel = Some(self.current_heading());
             }
+            Key::Char('w') => {
+                self.theme.full = !self.theme.full;
+                self.relayout();
+                self.flash(if self.theme.full {
+                    "full width"
+                } else {
+                    "fixed width"
+                });
+            }
             Key::Char(']') => self.step_heading(true),
             Key::Char('[') => self.step_heading(false),
             Key::Char('c') => self.step_change(true),

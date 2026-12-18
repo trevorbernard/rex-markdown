@@ -150,6 +150,8 @@ pub struct Layout {
     pub left: f32,
     wide: f32,
     need: f32,
+    /// Body size after normalising to the face.
+    base: f32,
 }
 
 /// Inline and block code x-height relative to the body x-height.
@@ -168,8 +170,6 @@ const H12_ABOVE: f32 = 1.5;
 const H3_ABOVE: f32 = 1.15;
 const META_CODE: usize = 1;
 const META_LINK: usize = 2;
-/// Body measure, in average characters per line.
-const MEASURE: f32 = 68.0;
 /// Code and tables may break out of the measure up to this many times its width.
 const BREAKOUT: f32 = 1.45;
 
@@ -961,7 +961,8 @@ fn fit_columns(natural: &[f32], avail: f32, min: f32) -> Vec<f32> {
     natural.iter().map(|n| n.min(lo.max(min))).collect()
 }
 
-/// Lays the document out in a column centred in `width` pixels.
+/// Lays the document out in a column centred in `width` pixels: a fixed
+/// measure, or the whole width less margins for the change bars and rail.
 pub fn layout(
     doc: &Doc,
     fonts: &mut Fonts,
@@ -971,7 +972,12 @@ pub fn layout(
     width: u32,
     base: f32,
 ) -> Layout {
-    let margin = (base * 1.5).min(width as f32 * 0.05).max(base * 0.6);
+    let margin = if theme.full {
+        (base * 2.8).min(width as f32 * 0.08)
+    } else {
+        (base * 1.5).min(width as f32 * 0.05)
+    }
+    .max(base * 0.6);
     let avail = (width as f32 - 2.0 * margin).max(base * 8.0);
     let mut ctx = Ctx {
         fs: &mut fonts.fs,
@@ -997,6 +1003,7 @@ pub fn layout(
             left: 0.0,
             wide: 0.0,
             need: 0.0,
+            base: 0.0,
             headings: Vec::new(),
             codes: Vec::new(),
             extents: Vec::new(),
@@ -1026,11 +1033,15 @@ pub fn layout(
     let probe = ctx.shape(sample, ctx.body(theme.fg), None, None);
     let ch = buf_width(&probe) / sample[0].text.chars().count() as f32;
     ctx.baseline = probe.layout_runs().next().map_or(base, |r| r.line_y);
-    let col = avail.min((ch * MEASURE).round());
+    let col = if theme.full {
+        avail.round()
+    } else {
+        avail.min((ch * theme.chars).round())
+    };
     let x = ((width as f32 - col) / 2.0).max(0.0).round();
     let wide = avail.min(col * BREAKOUT);
     let wide_left = ((width as f32 - wide) / 2.0).max(0.0);
-    (ctx.out.column, ctx.out.left, ctx.out.wide) = (col, x, wide);
+    (ctx.out.column, ctx.out.left, ctx.out.wide, ctx.out.base) = (col, x, wide, base);
     let mut y = base * 1.2;
     for (i, (_, b)) in doc.blocks.iter().enumerate() {
         if i > 0 {
@@ -1135,6 +1146,7 @@ impl Layout {
             left: 0.0,
             wide: 0.0,
             need: 0.0,
+            base: 0.0,
             headings: Vec::new(),
             codes: Vec::new(),
             extents: Vec::new(),
@@ -1190,7 +1202,7 @@ impl Layout {
     /// short tick in `removed` where blocks were removed.
     pub fn set_marks(&mut self, changes: &Changes, color: Rgb, removed: Rgb) {
         self.marks.clear();
-        let base = self.base_hint();
+        let base = self.base.max(6.0);
         let t = (base * 0.14).round().max(2.0);
         let gutter = |left: f32| (left - (base * 0.9).min(left * 0.6)).round();
         let mark = |x: f32, y: f32, h: f32, c: Rgb| {
@@ -1221,11 +1233,6 @@ impl Layout {
             let h = base * 0.5;
             self.marks.push(mark(gutter(left), y - h / 2.0, h, removed));
         }
-    }
-
-    /// Body size, recovered from the measure.
-    fn base_hint(&self) -> f32 {
-        (self.column / (MEASURE * 0.55)).max(6.0)
     }
 
     /// Top of top-level block `i`.

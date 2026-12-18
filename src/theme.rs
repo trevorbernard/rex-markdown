@@ -10,6 +10,7 @@
 //! link = #89b4fa
 //! scale = 1.1
 //! density = 1.15              # >1 tighter, <1 looser
+//! width = full                # or: fixed (68 characters), or a number of characters
 //! ```
 
 use std::path::PathBuf;
@@ -34,6 +35,10 @@ pub struct Theme {
     pub alerts: [Rgb; 5],
     /// Above 1 tightens line spacing and gaps; below 1 loosens them.
     pub density: f32,
+    /// Text column width in average characters, unless `full`.
+    pub chars: f32,
+    /// The text column fills the pane.
+    pub full: bool,
 }
 
 struct Palette {
@@ -140,9 +145,14 @@ pub struct Config {
     pub mono_font: Option<String>,
     pub scale: f32,
     pub density: f32,
+    /// `width = fixed | full | N` (characters).
+    pub chars: f32,
+    pub full: bool,
     values: Vec<(String, String)>,
 }
 
+/// Body measure, in average characters per line.
+const DEFAULT_CHARS: f32 = 68.0;
 const DEFAULT_FG: Rgb = [0xd8, 0xdc, 0xe2];
 const DEFAULT_BG: Rgb = [0x1c, 0x1e, 0x24];
 /// GitHub's alert colours, for the terminal theme.
@@ -230,6 +240,11 @@ impl Config {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|d| d.is_finite())
                 .map_or(1.0, |d| d.clamp(0.5, 2.0)),
+            chars: get("width")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+                .map_or(DEFAULT_CHARS, |n| n.clamp(30.0, 200.0)),
+            full: matches!(get("width").as_deref(), Some("full" | "100%")),
             values,
         }
     }
@@ -305,6 +320,8 @@ impl Config {
             rule: self.color("rule").unwrap_or(with_alpha(fg, 0.2)),
             quote_bar: self.color("quote").unwrap_or(with_alpha(fg, 0.3)),
             density: self.density,
+            chars: self.chars,
+            full: self.full,
         }
     }
 }
@@ -377,6 +394,10 @@ mod tests {
             1.2
         );
         assert_eq!(c.mono_font.as_deref(), Some("Iosevka"));
+        assert_eq!((c.chars, c.full), (68.0, false));
+        assert!(Config::parse("width = full").full);
+        assert_eq!(Config::parse("width = 90").chars, 90.0);
+        assert_eq!(Config::parse("width = 5").chars, 30.0);
         let t = Config::parse("background = terminal").theme(None, Some([1, 2, 3]));
         assert_eq!(t.bg, Some([1, 2, 3]));
     }
