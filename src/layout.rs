@@ -100,6 +100,29 @@ enum Item {
     },
 }
 
+pub struct Heading {
+    pub level: u8,
+    pub text: String,
+    pub y: f32,
+}
+
+/// A fenced or indented code block: its box and its text, for copying.
+pub struct CodeBlock {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub text: String,
+}
+
+/// Top-level blocks that changed since a baseline, by index into `Doc::blocks`.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Changes {
+    pub changed: Vec<usize>,
+    /// Blocks were removed just before these indices (`len` means at the end).
+    pub deleted: Vec<usize>,
+}
+
 pub struct Hit {
     pub x: f32,
     pub y: f32,
@@ -115,6 +138,12 @@ pub struct Layout {
     pub anchors: HashMap<String, f32>,
     pub hits: Vec<Hit>,
     items: Vec<(f32, f32, Item)>,
+    pub headings: Vec<Heading>,
+    pub codes: Vec<CodeBlock>,
+    /// Top, bottom and left edge of each top-level block.
+    extents: Vec<(f32, f32, f32)>,
+    /// Change markers, drawn over `items`; replaced without a relayout.
+    marks: Vec<(f32, f32, Item)>,
     /// Text column width and left edge, the breakout width, and the widest
     /// any block asked to break out to.
     pub column: f32,
@@ -156,6 +185,8 @@ struct Ctx<'a> {
     wide: Option<(f32, f32)>,
     /// Offset from a body line's top to its baseline.
     baseline: f32,
+    /// Leftmost x the current top-level block reached (wide blocks break out).
+    min_x: f32,
     /// Body x-height and cap height, per em.
     xh: f32,
     cap: f32,
@@ -168,14 +199,14 @@ fn color(c: Rgb) -> Color {
     Color::rgb(c[0], c[1], c[2])
 }
 
-fn buf_height(buf: &Buffer) -> f32 {
+pub fn buf_height(buf: &Buffer) -> f32 {
     buf.layout_runs()
         .last()
         .map(|r| r.line_top + r.line_height)
         .unwrap_or(0.0)
 }
 
-fn buf_width(buf: &Buffer) -> f32 {
+pub fn buf_width(buf: &Buffer) -> f32 {
     buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
 }
 
@@ -449,6 +480,16 @@ impl<'a> Ctx<'a> {
                     tnum: false,
                 };
                 self.out.anchors.entry(slug(spans)).or_insert(y);
+                self.out.headings.push(Heading {
+                    level: *level,
+                    text: spans
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<String>()
+                        .trim()
+                        .to_string(),
+                    y,
+                });
                 let mut y = y + self.balanced(spans, x, y, w, st);
                 if *level <= 2 {
                     y += self.sp(0.25);
@@ -604,6 +645,13 @@ impl<'a> Ctx<'a> {
         }
         let h = buf_height(&buf) + 2.0 * pad;
         if let Some(bg) = bg {
+            self.out.codes.push(CodeBlock {
+                x,
+                y,
+                w,
+                h,
+                text: code.trim_end_matches('\n').to_string(),
+            });
             self.push(
                 y,
                 y + h,
@@ -629,6 +677,7 @@ impl<'a> Ctx<'a> {
                 self.out.need = self.out.need.max(need);
                 let nw = need.min(max);
                 let nx = (x + w / 2.0 - nw / 2.0).max(left).round();
+                self.min_x = self.min_x.min(nx);
                 (nx, nw)
             }
             _ => (x, w),
@@ -935,6 +984,7 @@ pub fn layout(
         xh: REF_XH,
         cap: 0.727,
         code_scale: CODE_XH,
+        min_x: 0.0,
         depth: 0,
         out: Layout {
             height: 0.0,
@@ -946,6 +996,10 @@ pub fn layout(
             left: 0.0,
             wide: 0.0,
             need: 0.0,
+            headings: Vec::new(),
+            codes: Vec::new(),
+            extents: Vec::new(),
+            marks: Vec::new(),
         },
     };
     // Sizes and the measure come from the faces themselves.
@@ -987,11 +1041,72 @@ pub fn layout(
         }
         ctx.out.tops.push(y);
         ctx.wide = Some((wide_left, wide));
+        ctx.min_x = x;
+        let top = y;
         y = ctx.block(b, x, y, col, theme.fg);
+        ctx.out.extents.push((top, y, ctx.min_x));
         ctx.wide = None;
     }
     ctx.out.height = y + base * 2.0;
     ctx.out
+}
+
+/// Colour of the tick where blocks were removed.
+const REMOVED: Rgb = [0xf8, 0x51, 0x49];
+
+/// Draws a shaped buffer with its top-left at (x, y), in canvas coordinates
+/// offset by `canvas.y0`.
+pub fn draw_text(fonts: &mut Fonts, canvas: &mut Canvas, x: f32, y: f32, buf: &Buffer, color: Rgb) {
+    let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
+    let def = Color::rgb(color[0], color[1], color[2]);
+    for run in buf.layout_runs() {
+        if y + run.line_top > bottom || y + run.line_top + run.line_height < top {
+            continue;
+        }
+        for g in run.glyphs {
+            let pg = g.physical((x, y + run.line_y), 1.0);
+            let c = g.color_opt.unwrap_or(def);
+            fonts
+                .cache
+                .with_pixels(&mut fonts.fs, pg.cache_key, c, |dx, dy, c| {
+                    canvas.blend(pg.x + dx, pg.y + dy, [c.r(), c.g(), c.b()], c.a())
+                });
+        }
+        let mut p = Painter {
+            canvas,
+            ox: x.round() as i32,
+            oy: y.round() as i32,
+        };
+        render_decoration(&mut p, &run, def);
+    }
+}
+
+/// One line of UI text in the body face, cut with an ellipsis to fit `max_w`.
+pub fn label(fonts: &mut Fonts, text: &str, size: f32, weight: Weight, max_w: f32) -> Buffer {
+    let shape = |fs: &mut FontSystem, t: &str| {
+        let mut buf = Buffer::new(fs, Metrics::new(size, (size * 1.3).round()));
+        buf.set_wrap(Wrap::None);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
+        buf.set_text(t, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
+        buf
+    };
+    let buf = shape(&mut fonts.fs, text);
+    if buf_width(&buf) <= max_w {
+        return buf;
+    }
+    let ell = buf_width(&shape(&mut fonts.fs, "…"));
+    let cut = buf
+        .layout_runs()
+        .next()
+        .and_then(|run| {
+            run.glyphs
+                .iter()
+                .find(|g| g.x + g.w > max_w - ell)
+                .map(|g| g.start)
+        })
+        .unwrap_or(text.len());
+    shape(&mut fonts.fs, &format!("{}…", text[..cut].trim_end()))
 }
 
 struct Painter<'a> {
@@ -1022,6 +1137,10 @@ impl Layout {
             left: 0.0,
             wide: 0.0,
             need: 0.0,
+            headings: Vec::new(),
+            codes: Vec::new(),
+            extents: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -1034,7 +1153,7 @@ impl Layout {
     /// Rasterizes everything that intersects the canvas strip.
     pub fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
         let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
-        for (t, b, item) in &self.items {
+        for (t, b, item) in self.items.iter().chain(&self.marks) {
             if *b < top || *t > bottom {
                 continue;
             }
@@ -1064,31 +1183,62 @@ impl Layout {
                     color,
                 } => canvas.square_stroke(*x, *y, *s, *r, *t, *color),
                 Item::Image { x, y, img } => canvas.image(*x, *y, img),
-                Item::Text { x, y, buf, color } => {
-                    let def = Color::rgb(color[0], color[1], color[2]);
-                    for run in buf.layout_runs() {
-                        if y + run.line_top > bottom || y + run.line_top + run.line_height < top {
-                            continue;
-                        }
-                        for g in run.glyphs {
-                            let pg = g.physical((*x, y + run.line_y), 1.0);
-                            let c = g.color_opt.unwrap_or(def);
-                            fonts
-                                .cache
-                                .with_pixels(&mut fonts.fs, pg.cache_key, c, |dx, dy, c| {
-                                    canvas.blend(pg.x + dx, pg.y + dy, [c.r(), c.g(), c.b()], c.a())
-                                });
-                        }
-                        let mut p = Painter {
-                            canvas,
-                            ox: x.round() as i32,
-                            oy: y.round() as i32,
-                        };
-                        render_decoration(&mut p, &run, def);
-                    }
-                }
+                Item::Text { x, y, buf, color } => draw_text(fonts, canvas, *x, *y, buf, *color),
             }
         }
+    }
+
+    /// Replaces the change markers: a bar beside each changed block and a
+    /// short red tick where blocks were removed.
+    pub fn set_marks(&mut self, changes: &Changes, color: Rgb) {
+        self.marks.clear();
+        let base = self.base_hint();
+        let t = (base * 0.14).round().max(2.0);
+        let gutter = |left: f32| (left - (base * 0.9).min(left * 0.6)).round();
+        let mark = |x: f32, y: f32, h: f32, c: Rgb| {
+            let item = Item::Rect {
+                x,
+                y,
+                w: t,
+                h,
+                r: t / 2.0,
+                color: [c[0], c[1], c[2], 255],
+            };
+            (y, y + h, item)
+        };
+        for &i in &changes.changed {
+            if let Some(&(top, bottom, left)) = self.extents.get(i) {
+                self.marks
+                    .push(mark(gutter(left), top, bottom - top, color));
+            }
+        }
+        for &i in &changes.deleted {
+            let prev = i.checked_sub(1).and_then(|p| self.extents.get(p));
+            let (y, left) = match (prev, self.extents.get(i)) {
+                (Some(p), Some(n)) => ((p.1 + n.0) / 2.0, p.2.min(n.2)),
+                (Some(p), None) => (p.1 + base * 0.5, p.2),
+                (None, Some(n)) => (n.0 - base * 0.5, n.2),
+                (None, None) => (base, self.left),
+            };
+            let h = base * 0.5;
+            self.marks.push(mark(gutter(left), y - h / 2.0, h, REMOVED));
+        }
+    }
+
+    /// Body size, recovered from the measure.
+    fn base_hint(&self) -> f32 {
+        (self.column / (MEASURE * 0.55)).max(6.0)
+    }
+
+    /// Top of top-level block `i`.
+    pub fn block_top(&self, i: usize) -> Option<f32> {
+        self.extents.get(i).map(|e| e.0)
+    }
+
+    pub fn code_at(&self, x: f32, y: f32) -> Option<&CodeBlock> {
+        self.codes
+            .iter()
+            .find(|c| x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {

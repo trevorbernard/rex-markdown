@@ -32,7 +32,6 @@ pub struct Theme {
     pub density: f32,
 }
 
-#[derive(Default)]
 pub struct Config {
     pub font: Option<String>,
     pub mono_font: Option<String>,
@@ -77,6 +76,12 @@ fn config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("rex-markdown").join("config"))
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::parse("")
+    }
 }
 
 impl Config {

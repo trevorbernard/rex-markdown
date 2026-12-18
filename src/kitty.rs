@@ -45,6 +45,19 @@ pub fn unplace(out: &mut Vec<u8>, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id},p=1\x1b\\");
 }
 
+/// Shows all of image `id` at pixel `(px, py)`, above the page tiles.
+pub fn overlay(out: &mut Vec<u8>, id: u32, px: u32, py: u32, cell: (u32, u32)) {
+    let (cw, ch) = cell;
+    let _ = write!(
+        out,
+        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p=1,X={},Y={},z=1,C=1\x1b\\",
+        py / ch + 1,
+        px / cw + 1,
+        px % cw,
+        py % ch,
+    );
+}
+
 pub fn free(out: &mut Vec<u8>, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,q=2,d=I,i={id}\x1b\\");
 }

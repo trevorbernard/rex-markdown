@@ -174,8 +174,17 @@ pub enum Key {
     Click(u16, u16),
     FocusIn,
     FocusOut,
+    /// Pointer moved with no button held (any-motion tracking, mode 1003), at cell (x, y).
+    Move(u16, u16),
     /// The terminal no longer has kitty image `id` (an error reply to a placement).
     ImageGone(u32),
+}
+
+/// Puts `text` on the clipboard of the machine showing the terminal (OSC 52).
+pub fn copy(out: &mut Vec<u8>, text: &str) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
 }
 
 /// Decodes complete key sequences from `buf`, leaving any partial one in place.
@@ -274,6 +283,7 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
                 [64, ..] => Some(Key::WheelUp),
                 [65, ..] => Some(Key::WheelDown),
                 [0, x, y] => Some(Key::Click(*x, *y)),
+                [35, x, y] => Some(Key::Move(*x, *y)),
                 _ => None,
             }
         }
@@ -288,7 +298,7 @@ mod tests {
 
     #[test]
     fn keys() {
-        let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[6~\x1b[I\x1b[".to_vec();
+        let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[<35;4;5M\x1b[6~\x1b[I\x1b[".to_vec();
         let k = parse_keys(&mut b);
         assert_eq!(
             k,
@@ -297,6 +307,7 @@ mod tests {
                 Key::Down,
                 Key::WheelDown,
                 Key::Click(10, 2),
+                Key::Move(4, 5),
                 Key::PageDown,
                 Key::FocusIn
             ]

@@ -16,10 +16,21 @@ rex-markdown open plan.md     # show in a viewer pane beside this Rex pane, reus
 ```
 
 Keys: `j`/`k` scroll, `space`/`b` page, `d`/`u` half page, `g`/`G` top/bottom,
-`+`/`-`/`0` zoom, `r` reload, click a link, `h` back, `q` quit. The mouse wheel
-scrolls.
+`]`/`[` next/previous heading, `t` outline, `c`/`C` next/previous change,
+`Esc` clear change marks, `y` copy the code block in view, `+`/`-`/`0` zoom,
+`r` reload, `h` back, `q` quit. The mouse wheel scrolls; click a link to follow
+it, or a code block to copy it (OSC 52, so it lands on the clipboard of the
+machine running Rex).
 
-The file live-reloads. When an edit lands off screen the view jumps to it.
+**Outline.** A rail of short dashes at the right edge, one per heading (to H3),
+marks where you are. Hover it to open the list of headings and click one to
+jump; `t` opens it from the keyboard (`j`/`k`, `Enter`, `Esc`). The rail hides
+when the pane is too narrow to fit it beside the text.
+
+**Changes.** The file live-reloads. When an edit lands off screen the view
+jumps to it, and every block changed since you last left the pane gets a bar in
+the left gutter (a red tick where blocks were removed); the status line counts
+them. `c`/`C` step through them and `Esc` clears them.
 
 ## Rex integration
 

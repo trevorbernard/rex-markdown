@@ -1,7 +1,9 @@
 mod canvas;
+mod diff;
 mod doc;
 mod kitty;
 mod layout;
+mod outline;
 mod rex;
 mod term;
 mod theme;

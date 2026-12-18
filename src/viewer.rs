@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::canvas::Canvas;
+use crate::diff;
 use crate::doc::{self, Doc};
 use crate::kitty;
-use crate::layout::{self, Fonts, ImageCache, Layout};
+use crate::layout::{self, Changes, Fonts, ImageCache, Layout};
+use crate::outline::{self, Outline};
 use crate::rex::{self, Control, Resume};
-use crate::term::{Key, Size, Tty};
+use crate::term::{self, Key, Size, Tty};
 use crate::theme::{Config, Theme};
 
 const TILE: u32 = 512;
@@ -62,6 +64,10 @@ struct Viewer {
     resume_at: Option<Instant>,
     out: Vec<u8>,
     dirty: bool,
+    outline: Outline,
+    /// Block sources as last seen, and what changed since.
+    baseline: Vec<String>,
+    changes: Changes,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -104,6 +110,8 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let size = tty.size(replies.cell);
     let fonts = Fonts::load(config.font.as_deref(), config.mono_font.as_deref());
     let doc = doc::parse(&src);
+    let baseline = diff::sources(&src, &doc);
+    let first_id = (std::process::id() & 0xffff) << 12 | 1;
     let mut v = Viewer {
         tty,
         fonts,
@@ -123,7 +131,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
         laid: (0, 0.0),
         relayout_at: None,
         status_row: 0,
-        next_id: (std::process::id() & 0xffff) << 12 | 1,
+        next_id: first_id + 2,
         history: Vec::new(),
         focused: opts.follow.is_none(),
         done_reported: false,
@@ -133,12 +141,15 @@ pub fn run(opts: Opts) -> io::Result<()> {
         resume_at: None,
         out: Vec::new(),
         dirty: true,
+        outline: Outline::new(first_id, first_id + 1),
+        baseline,
+        changes: Changes::default(),
     };
     if let Some((c, _)) = &v.control {
         c.register();
     }
     v.out
-        .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[2J");
+        .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J");
     v.relayout();
     if let Some(at) = opts.at {
         v.scroll = at.clamp(0.0, 1.0) * v.max_scroll();
@@ -216,6 +227,9 @@ impl Viewer {
             width,
             base,
         );
+        self.layout.set_marks(&self.changes, self.theme.link);
+        self.outline.generation += 1;
+        self.outline.sel = None;
         self.scroll = (frac * self.max_scroll()).round();
         self.dirty = true;
     }
@@ -337,6 +351,22 @@ impl Viewer {
         for id in self.stale.drain(..) {
             kitty::free(&mut self.out, id);
         }
+        let geom = outline::Geom {
+            width: self.width(),
+            area_h: area,
+            cell,
+            base: self.base(),
+            column_right: self.layout.left + self.layout.column + dx as f32,
+        };
+        let current = self.current_heading();
+        self.outline.draw(
+            &mut self.out,
+            &mut self.fonts,
+            &self.theme,
+            &self.layout.headings,
+            current,
+            geom,
+        );
         self.status_line();
         self.out.extend_from_slice(b"\x1b[?2026l");
         self.flush();
@@ -354,7 +384,13 @@ impl Viewer {
             _ => String::new(),
         };
         let left = format!(" {}", self.name());
-        let right = format!("{msg}  {pct:>3}% ");
+        let n = self.changes.changed.len() + self.changes.deleted.len();
+        let changed = match n {
+            0 => String::new(),
+            1 => "  1 change".into(),
+            n => format!("  {n} changes"),
+        };
+        let right = format!("{msg}{changed}  {pct:>3}% ");
         let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
         let line: String = format!("{left}{}{right}", " ".repeat(pad))
             .chars()
@@ -415,6 +451,8 @@ impl Viewer {
         self.source = source;
         self.src = src;
         self.doc = doc::parse(&self.src);
+        self.baseline = diff::sources(&self.src, &self.doc);
+        self.changes = Changes::default();
         self.scroll = 0.0;
         self.relayout();
         self.announce();
@@ -444,6 +482,7 @@ impl Viewer {
             .count();
         self.src = src;
         self.doc = doc::parse(&self.src);
+        self.changes = diff::changes(&self.baseline, &diff::sources(&self.src, &self.doc));
         self.relayout();
         let block = self
             .doc
@@ -537,19 +576,175 @@ impl Viewer {
         }
     }
 
+    /// Outline entry for the section at the top of the view.
+    fn current_heading(&self) -> usize {
+        let hs = &self.layout.headings;
+        outline::current(hs, &outline::entries(hs), self.scroll + self.base() * 2.0)
+    }
+
+    /// Scrolls so outline entry `e` sits just below the top.
+    fn jump_heading(&mut self, e: usize) {
+        let hs = &self.layout.headings;
+        if let Some(&i) = outline::entries(hs).get(e) {
+            let y = hs[i].y;
+            self.set_scroll(y - self.base());
+        }
+    }
+
+    /// Scrolls to the next (or previous) heading of any level.
+    fn step_heading(&mut self, forward: bool) {
+        let off = self.base();
+        let s = self.scroll;
+        let ys = self.layout.headings.iter().map(|h| h.y - off);
+        let y = if forward {
+            ys.into_iter().find(|y| *y > s + 1.0)
+        } else {
+            ys.into_iter().rev().find(|y| *y < s - 1.0)
+        };
+        if let Some(y) = y {
+            self.set_scroll(y);
+        }
+    }
+
+    /// Scrolls to the next (or previous) changed block.
+    fn step_change(&mut self, forward: bool) {
+        let mut ys: Vec<f32> = (self.changes.changed.iter())
+            .chain(&self.changes.deleted)
+            .filter_map(|&i| {
+                self.layout
+                    .block_top(i)
+                    .or(self.layout.block_top(i.saturating_sub(1)))
+            })
+            .map(|y| y - self.base())
+            .collect();
+        ys.sort_by(f32::total_cmp);
+        let none = ys.is_empty();
+        let s = self.scroll;
+        let y = if forward {
+            ys.into_iter().find(|y| *y > s + 1.0)
+        } else {
+            ys.into_iter().rev().find(|y| *y < s - 1.0)
+        };
+        match y {
+            Some(y) => self.set_scroll(y),
+            None if none => self.flash("no changes"),
+            None => self.flash(if forward {
+                "last change"
+            } else {
+                "first change"
+            }),
+        }
+    }
+
+    /// Forgets the change markers: what's shown now becomes the baseline.
+    fn clear_changes(&mut self) {
+        self.baseline = diff::sources(&self.src, &self.doc);
+        if self.changes != Changes::default() {
+            self.changes = Changes::default();
+            self.layout.set_marks(&self.changes, self.theme.link);
+            self.free_tiles();
+        }
+    }
+
+    fn copy_code(&mut self, text: String) {
+        term::copy(&mut self.out, &text);
+        let n = text.lines().count();
+        self.flash(if n == 1 {
+            "copied 1 line".to_string()
+        } else {
+            format!("copied {n} lines")
+        });
+    }
+
+    /// Centre of cell (x, y), 1-based, in pane pixels.
+    fn pane_px(&self, x: u16, y: u16) -> (f32, f32) {
+        (
+            (x.saturating_sub(1) as f32 + 0.5) * self.size.cw as f32,
+            (y.saturating_sub(1) as f32 + 0.5) * self.size.ch as f32,
+        )
+    }
+
+    /// Keys while the outline panel is open from the keyboard. Returns true if handled.
+    fn outline_key(&mut self, k: &Key) -> bool {
+        let n = outline::entries(&self.layout.headings).len();
+        let sel = self.outline.sel.unwrap_or_else(|| self.current_heading());
+        match k {
+            Key::Char('j') | Key::Down | Key::Ctrl('n') => {
+                self.outline.sel = Some((sel + 1).min(n.saturating_sub(1)))
+            }
+            Key::Char('k') | Key::Up | Key::Ctrl('p') => {
+                self.outline.sel = Some(sel.saturating_sub(1))
+            }
+            Key::Char('\n') => {
+                self.outline.open = false;
+                self.outline.sel = None;
+                self.jump_heading(sel);
+            }
+            Key::Esc | Key::Char('t') | Key::Char('q') => {
+                self.outline.open = false;
+                self.outline.sel = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Returns false to quit.
     fn key(&mut self, k: Key) -> bool {
         let line = (self.base() * 1.55 * 2.0).round();
         let page = self.area_h() as f32 * 0.9;
         let s = self.scroll;
+        if self.outline.open && self.outline_key(&k) {
+            return true;
+        }
         match k {
             Key::Char('q') | Key::Ctrl('c') => return false,
+            Key::Char('t') => {
+                self.outline.open = true;
+                self.outline.sel = Some(self.current_heading());
+            }
+            Key::Char(']') => self.step_heading(true),
+            Key::Char('[') => self.step_heading(false),
+            Key::Char('c') => self.step_change(true),
+            Key::Char('C') => self.step_change(false),
+            Key::Esc => self.clear_changes(),
+            Key::Char('y') => {
+                let (top, bot) = (self.scroll, self.scroll + self.area_h() as f32);
+                let code = self
+                    .layout
+                    .codes
+                    .iter()
+                    .find(|c| c.y + c.h > top && c.y < bot)
+                    .map(|c| c.text.clone());
+                match code {
+                    Some(t) => self.copy_code(t),
+                    None => self.flash("no code block in view"),
+                }
+            }
+            Key::Move(x, y) => {
+                let (px, py) = self.pane_px(x, y);
+                let hover = self.outline.contains(px, py);
+                let sel = if hover {
+                    self.outline.row_at(px, py).or(self.outline.sel)
+                } else if self.outline.open {
+                    self.outline.sel
+                } else {
+                    None
+                };
+                if hover != self.outline.hover || sel != self.outline.sel {
+                    self.outline.hover = hover;
+                    self.outline.sel = sel;
+                    self.dirty = true;
+                }
+            }
             Key::Char('j') | Key::Down | Key::Ctrl('e') | Key::Ctrl('n') => {
                 self.set_scroll(s + line)
             }
             Key::Char('k') | Key::Up | Key::Ctrl('y') | Key::Ctrl('p') => self.set_scroll(s - line),
-            Key::WheelDown => self.set_scroll(s + line * 1.5),
-            Key::WheelUp => self.set_scroll(s - line * 1.5),
+            // Rex sends one wheel event per row of trackpad travel: move one row,
+            // so the page tracks the finger.
+            Key::WheelDown => self.set_scroll(s + self.size.ch as f32),
+            Key::WheelUp => self.set_scroll(s - self.size.ch as f32),
             Key::Char(' ') | Key::PageDown | Key::Ctrl('f') => self.set_scroll(s + page),
             Key::Char('b') | Key::PageUp | Key::Ctrl('b') => self.set_scroll(s - page),
             Key::Char('d') | Key::Ctrl('d') => self.set_scroll(s + page / 2.0),
@@ -568,11 +763,22 @@ impl Viewer {
                 }
             }
             Key::Click(x, y) => {
-                let px =
-                    (x.saturating_sub(1) as f32 + 0.5) * self.size.cw as f32 - self.shift() as f32;
-                let py = self.scroll + (y.saturating_sub(1) as f32 + 0.5) * self.size.ch as f32;
-                if let Some(link) = self.layout.hit(px, py) {
+                let (px, py) = self.pane_px(x, y);
+                if let Some(e) = self.outline.row_at(px, py) {
+                    self.outline.open = false;
+                    self.jump_heading(e);
+                    return true;
+                }
+                if self.outline.contains(px, py) {
+                    self.outline.open = !self.outline.open;
+                    return true;
+                }
+                let (dx, dy) = (px - self.shift() as f32, py + self.scroll);
+                if let Some(link) = self.layout.hit(dx, dy) {
                     self.follow_link(link);
+                } else if let Some(code) = self.layout.code_at(dx, dy) {
+                    let text = code.text.clone();
+                    self.copy_code(text);
                 }
             }
             Key::FocusIn => {
@@ -583,9 +789,16 @@ impl Viewer {
                     rex::status(&mut self.out, "idle", &name);
                 }
             }
-            Key::FocusOut => self.focused = false,
+            // Leaving the pane counts as having seen the page: later changes
+            // are marked against this version.
+            Key::FocusOut => {
+                self.focused = false;
+                self.outline.hover = false;
+                self.baseline = diff::sources(&self.src, &self.doc);
+            }
             // The terminal dropped a tile (Rex frees image data on ED, for one):
             // forget it so the next frame uploads it again.
+            Key::ImageGone(id) if self.outline.lost(id) => {}
             Key::ImageGone(id) => {
                 if let Some(t) = self
                     .tiles
@@ -625,10 +838,12 @@ impl Viewer {
             if self.tty.wait(timeout) {
                 self.tty.read_some(&mut input)?;
                 for k in crate::term::parse_keys(&mut input) {
+                    let moved = matches!(k, Key::Move(..));
                     if !self.key(k) {
                         return Ok(());
                     }
-                    self.dirty = true;
+                    // Pointer motion redraws only when it changes the outline.
+                    self.dirty |= !moved;
                 }
             }
             let size = self.tty.size(self.cell_fallback);
@@ -669,12 +884,13 @@ impl Viewer {
         for id in self.stale.drain(..) {
             kitty::free(&mut self.out, id);
         }
+        self.outline.free(&mut self.out);
         rex::status_clear(&mut self.out);
         if let Some(r) = &self.resume {
             r.clear(&mut self.out);
         }
         self.out
-            .extend_from_slice(b"\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+            .extend_from_slice(b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l");
         self.flush();
         if let Some((c, _)) = &self.control {
             c.unregister();
