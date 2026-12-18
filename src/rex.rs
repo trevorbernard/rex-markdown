@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 pub const APP: &str = "rex-markdown";
 const TOKEN: &str = "OSC7577_TOKEN";
+/// `rex block inspect` exit status for a block that no longer exists.
+const BLOCK_NOT_FOUND: i32 = 3;
 
 fn b64(s: &str) -> String {
     STANDARD.encode(s)
@@ -154,15 +156,39 @@ impl Control {
         fs::rename(tmp, &self.target)
     }
 
+    /// The registered viewer is running and its pane still exists. A viewer
+    /// whose pane Rex dropped without ending it is stopped, so the caller
+    /// opens a fresh pane instead of retargeting an invisible one.
     fn viewer_alive(&self) -> bool {
-        let Some(pid) = fs::read_to_string(self.pid_file())
-            .ok()
+        let Ok(text) = fs::read_to_string(self.pid_file()) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        let Some(pid) = lines
+            .next()
             .and_then(|s| s.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
         else {
             return false;
         };
-        rustix::process::Pid::from_raw(pid)
-            .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+        if rustix::process::test_kill_process(pid).is_err() {
+            return false;
+        }
+        let Some(block) = lines.next().map(str::trim).filter(|b| !b.is_empty()) else {
+            return true;
+        };
+        let gone = Command::new("rex")
+            .args(["block", "inspect", block])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(BLOCK_NOT_FOUND));
+        if gone {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            let _ = fs::remove_file(self.pid_file());
+        }
+        !gone
     }
 
     /// True if this caller should start the viewer; false if another started one
@@ -184,14 +210,20 @@ impl Control {
             .is_ok()
     }
 
+    /// Records this viewer's pid and its own pane.
     pub fn register(&self) {
-        let _ = fs::write(self.pid_file(), std::process::id().to_string());
+        let block = std::env::var("REX_BLOCK").unwrap_or_default();
+        let _ = fs::write(
+            self.pid_file(),
+            format!("{}\n{block}\n", std::process::id()),
+        );
         let _ = fs::remove_file(self.lock_file());
     }
 
     pub fn unregister(&self) {
-        let ours = fs::read_to_string(self.pid_file())
-            .is_ok_and(|s| s.trim() == std::process::id().to_string());
+        let ours = fs::read_to_string(self.pid_file()).is_ok_and(|s| {
+            s.lines().next().map(str::trim) == Some(&std::process::id().to_string())
+        });
         if ours {
             let _ = fs::remove_file(self.pid_file());
         }
