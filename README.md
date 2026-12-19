@@ -9,6 +9,10 @@ Fenced code tagged `rust`, `sh`/`bash`, `python`, `js`/`javascript`, `ts`/`types
 `tsx`, `json`, `yaml`, `toml`, `lua` or `nix` is
 syntax highlighted (tree-sitter) in the theme's colours.
 
+Images are local files: PNG, JPEG, GIF, WebP and SVG. SVGs scale with the
+text size and set their text in the viewer's fonts. Remote URLs aren't
+fetched; they show their alt text.
+
 Built for [Rex](https://www.superlogical.com/rex) and Claude Code. It needs a
 terminal that implements the kitty graphics protocol (Rex, kitty, Ghostty);
 it doesn't work through tmux.

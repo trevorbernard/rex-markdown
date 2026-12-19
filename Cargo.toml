@@ -28,6 +28,7 @@ tree-sitter-javascript = "0.25.0"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-lua = "0.5.0"
+resvg = { version = "0.51.0", default-features = false, features = ["fontdb", "raster-images"] }
 
 [profile.release]
 lto = "thin"

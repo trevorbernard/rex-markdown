@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,7 +67,120 @@ impl Fonts {
     }
 }
 
-pub type ImageCache = HashMap<PathBuf, Option<Arc<RgbaImage>>>;
+/// Decoded images by path; `None` for one that failed to load.
+#[derive(Default)]
+pub struct ImageCache {
+    raster: HashMap<PathBuf, Option<Arc<RgbaImage>>>,
+    svg: HashMap<PathBuf, Option<Svg>>,
+    /// The viewer's fonts, for SVG text; copied when the first SVG loads.
+    fonts: Option<Arc<SvgFonts>>,
+}
+
+impl ImageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// CSS pixel size an SVG's units assume for body text; SVGs scale by the
+/// body size over this, so they follow zoom and the display's density.
+const SVG_BODY: f32 = 16.0;
+/// Tallest an SVG is drawn, in pixels.
+const SVG_MAX_H: f32 = 16384.0;
+
+/// usvg's font database: a newer fontdb than cosmic-text's, so a distinct type.
+type SvgFonts = resvg::usvg::fontdb::Database;
+
+/// The fonts of `db` and its generic families, loaded into usvg's database.
+fn svg_fonts(db: &fontdb::Database) -> SvgFonts {
+    use resvg::usvg::fontdb as svg;
+    type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
+    let mut out = SvgFonts::new();
+    let (mut files, mut blobs) = (HashSet::new(), HashSet::new());
+    for face in db.faces() {
+        let data: Data = match &face.source {
+            fontdb::Source::File(path) => {
+                if !files.insert(path.clone()) {
+                    continue;
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) => Arc::new(bytes),
+                    Err(_) => continue,
+                }
+            }
+            fontdb::Source::Binary(data) | fontdb::Source::SharedFile(_, data) => {
+                if !blobs.insert(Arc::as_ptr(data).cast::<u8>()) {
+                    continue;
+                }
+                data.clone()
+            }
+        };
+        out.load_font_source(svg::Source::Binary(data));
+    }
+    out.set_sans_serif_family(db.family_name(&fontdb::Family::SansSerif));
+    out.set_serif_family(db.family_name(&fontdb::Family::Serif));
+    out.set_monospace_family(db.family_name(&fontdb::Family::Monospace));
+    out
+}
+
+/// A parsed SVG and its last rasterization, kept while the size holds.
+struct Svg {
+    tree: resvg::usvg::Tree,
+    drawn: Option<Arc<RgbaImage>>,
+}
+
+impl Svg {
+    fn load(path: &Path, fonts: &Arc<SvgFonts>) -> Option<Self> {
+        use resvg::usvg;
+        let data = std::fs::read(path).ok()?;
+        let opt = usvg::Options {
+            resources_dir: path.parent().map(Path::to_path_buf),
+            font_family: "sans-serif".into(),
+            ..Default::default()
+        };
+        let fonts = fonts.clone();
+        let font = usvg::FontdbResolver::new(move || fonts);
+        let resolvers = usvg::Resolvers {
+            font: &font,
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_data(&data, &opt, &resolvers).ok()?;
+        Some(Svg { tree, drawn: None })
+    }
+
+    /// Rasterized at `scale`, or smaller to fit `max_w`.
+    fn draw(&mut self, scale: f32, max_w: f32) -> Option<Arc<RgbaImage>> {
+        use resvg::tiny_skia::{Pixmap, Transform};
+        let size = self.tree.size();
+        let scale = scale
+            .min(max_w / size.width())
+            .min(SVG_MAX_H / size.height());
+        let w = (size.width() * scale).round().max(1.0) as u32;
+        let h = (size.height() * scale).round().max(1.0) as u32;
+        if let Some(img) = self.drawn.as_ref().filter(|i| i.dimensions() == (w, h)) {
+            return Some(img.clone());
+        }
+        let mut pixmap = Pixmap::new(w, h)?;
+        let fit = Transform::from_scale(w as f32 / size.width(), h as f32 / size.height());
+        resvg::render(&self.tree, fit, &mut pixmap.as_mut());
+        let rgba = pixmap
+            .pixels()
+            .iter()
+            .flat_map(|p| {
+                let c = p.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect();
+        let img = Arc::new(RgbaImage::from_raw(w, h, rgba)?);
+        self.drawn = Some(img.clone());
+        Some(img)
+    }
+}
+
+fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
 
 enum Item {
     Text {
@@ -1053,14 +1166,27 @@ impl<'a> Ctx<'a> {
     }
 
     fn image(&mut self, url: &str, alt: &str, x: f32, y: f32, w: f32) -> f32 {
-        let img = if url.contains("://") {
-            None
-        } else {
-            let path = self.dir.join(url.trim_start_matches("file://"));
-            self.images
+        let path = (!url.contains("://")).then(|| self.dir.join(url));
+        let img = match path {
+            None => None,
+            Some(path) if is_svg(&path) => {
+                let fonts = self
+                    .images
+                    .fonts
+                    .get_or_insert_with(|| Arc::new(svg_fonts(self.fs.db())));
+                self.images
+                    .svg
+                    .entry(path.clone())
+                    .or_insert_with(|| Svg::load(&path, fonts))
+                    .as_mut()
+                    .and_then(|svg| svg.draw(self.base / SVG_BODY, w))
+            }
+            Some(path) => self
+                .images
+                .raster
                 .entry(path.clone())
                 .or_insert_with(|| image::open(&path).ok().map(|i| Arc::new(i.to_rgba8())))
-                .clone()
+                .clone(),
         };
         let Some(img) = img else {
             let mut st = self.body(self.theme.muted);
@@ -1509,6 +1635,39 @@ mod tests {
             width,
             20.0,
         )
+    }
+
+    #[test]
+    fn svg_scales_with_body_size_and_fits_the_column() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-svg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = |w: u32| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="50">
+                <rect width="{w}" height="50" fill="#f00"/><text y="20">hi</text></svg>"##
+            )
+        };
+        std::fs::write(dir.join("small.svg"), svg(100)).unwrap();
+        std::fs::write(dir.join("wide.SVG"), svg(5000)).unwrap();
+        std::fs::write(dir.join("broken.svg"), "<svg").unwrap();
+        let mut fonts = Fonts::load(None, None, None);
+        let mut images = ImageCache::new();
+        let mut sizes = |src: &str, base: f32| -> Vec<(u32, u32)> {
+            let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
+            let doc = crate::doc::parse(src);
+            let l = layout(&doc, &mut fonts, &mut images, &dir, theme, 1200, base);
+            let imgs = l.items.iter().filter_map(|(_, _, i)| match i {
+                Item::Image { img, .. } => Some(img.dimensions()),
+                _ => None,
+            });
+            imgs.collect()
+        };
+        assert_eq!(sizes("![a](small.svg)", 16.0), [(100, 50)]);
+        assert_eq!(sizes("![a](small.svg)", 32.0), [(200, 100)]);
+        let wide = sizes("![a](wide.SVG)", 16.0);
+        assert!(wide[0].0 < 1200 && wide[0].1 == (wide[0].0 as f32 / 100.0).round() as u32);
+        assert_eq!(sizes("![a](broken.svg)", 16.0), []);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
