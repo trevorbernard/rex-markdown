@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -132,6 +133,20 @@ pub struct CodeBlock {
     pub text: String,
 }
 
+/// A code block wider than its box. Its text is drawn into its own image and
+/// shown through the `w`-wide window at (`x`, `y`), scrolled sideways.
+pub struct Scroller {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub content_w: f32,
+    /// Identifies the rendered pixels: text, colours and size.
+    pub key: u64,
+    buf: Buffer,
+    color: Rgb,
+}
+
 /// Top-level blocks that changed since a baseline, by index into `Doc::blocks`.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Changes {
@@ -157,6 +172,7 @@ pub struct Layout {
     items: Vec<(f32, f32, Item)>,
     pub headings: Vec<Heading>,
     pub codes: Vec<CodeBlock>,
+    pub scrollers: Vec<Scroller>,
     /// Top, bottom and left edge of each top-level block.
     extents: Vec<(f32, f32, f32)>,
     /// Change markers, drawn over `items`; replaced without a relayout.
@@ -172,7 +188,7 @@ pub struct Layout {
 }
 
 /// Inline and block code x-height relative to the body x-height.
-const CODE_XH: f32 = 0.87;
+const CODE_XH: f32 = 0.94;
 /// Body x-height (per em) that the base size is tuned for: Inter's. Faces
 /// with a smaller eye are set larger to read at the same size.
 const REF_XH: f32 = 0.546;
@@ -676,7 +692,7 @@ impl<'a> Ctx<'a> {
         fg: Rgb,
     ) -> f32 {
         let pad = if bg.is_some() { self.sp(0.7) } else { 0.0 };
-        let mut st = TextStyle {
+        let st = TextStyle {
             size: self.base * self.code_scale,
             line: self.lead(CODE_LINE),
             weight: Weight::NORMAL,
@@ -693,16 +709,12 @@ impl<'a> Ctx<'a> {
                 style: Default::default(),
             }],
         };
-        // Code keeps its line structure: break out of the measure, then shrink
-        // to fit (to 60%), and wrap only past that.
-        let mut buf = self.shape(&span, st, None, None);
+        // Code keeps its line structure: it breaks out of the measure, and
+        // what still doesn't fit scrolls sideways.
+        let buf = self.shape(&span, st, None, None);
         let natural = buf_width(&buf);
         let (x, w) = self.breakout(x, w, natural.ceil() + 2.0 * pad);
         let avail = w - 2.0 * pad;
-        if natural > avail {
-            st.size *= (avail / natural).max(0.6);
-            buf = self.shape(&span, st, Some(avail), None);
-        }
         let h = buf_height(&buf) + 2.0 * pad;
         if let Some(bg) = bg {
             self.out.codes.push(CodeBlock {
@@ -725,7 +737,25 @@ impl<'a> Ctx<'a> {
                 },
             );
         }
-        self.place(buf, x + pad, y + pad, fg);
+        if natural > avail {
+            let mut hasher = DefaultHasher::new();
+            for s in &span {
+                (&s.text, s.style.color).hash(&mut hasher);
+            }
+            (st.size.to_bits(), st.line.to_bits(), fg).hash(&mut hasher);
+            self.out.scrollers.push(Scroller {
+                x: (x + pad).round(),
+                y: (y + pad).round(),
+                w: avail.floor(),
+                h: buf_height(&buf).ceil(),
+                content_w: natural.ceil(),
+                key: hasher.finish(),
+                buf,
+                color: fg,
+            });
+        } else {
+            self.place(buf, x + pad, y + pad, fg);
+        }
         y + h
     }
 
@@ -1093,6 +1123,7 @@ pub fn layout(
             base: 0.0,
             headings: Vec::new(),
             codes: Vec::new(),
+            scrollers: Vec::new(),
             extents: Vec::new(),
             marks: Vec::new(),
         },
@@ -1233,6 +1264,7 @@ impl Layout {
             base: 0.0,
             headings: Vec::new(),
             codes: Vec::new(),
+            scrollers: Vec::new(),
             extents: Vec::new(),
             marks: Vec::new(),
         }
@@ -1374,6 +1406,39 @@ impl Layout {
             .find(|c| x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
     }
 
+    pub fn scroller_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.codes
+            .iter()
+            .find(|c| x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h)
+            .and_then(|c| {
+                self.scrollers
+                    .iter()
+                    .position(|s| s.y >= c.y && s.y < c.y + c.h && s.x >= c.x && s.x < c.x + c.w)
+            })
+    }
+
+    /// Draws scroller `i`'s whole text into `canvas`, whose coordinates start
+    /// at the scroller's top-left corner.
+    pub fn draw_scroller(&self, i: usize, fonts: &mut Fonts, canvas: &mut Canvas) {
+        let s = &self.scrollers[i];
+        draw_text(fonts, canvas, 0.0, 0.0, &s.buf, s.color);
+    }
+
+    /// Draws every scroller at offset 0, cut at its window (for `--png`).
+    pub fn draw_scrollers(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
+        for (i, s) in self.scrollers.iter().enumerate() {
+            let mut c = Canvas::new(s.content_w as u32, s.h as u32, 0, None);
+            self.draw_scroller(i, fonts, &mut c);
+            let (ox, oy) = (s.x as i32, s.y as i32);
+            for y in 0..c.h {
+                for x in 0..(s.w as i32).min(c.w) {
+                    let p = &c.data[((y * c.w + x) * 4) as usize..][..4];
+                    canvas.blend(ox + x, oy + y, [p[0], p[1], p[2]], p[3]);
+                }
+            }
+        }
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         self.hits
             .iter()
@@ -1398,6 +1463,21 @@ mod tests {
             width,
             20.0,
         )
+    }
+
+    #[test]
+    fn wide_code_scrolls_at_full_size() {
+        let mut fonts = Fonts::load(None, None, None);
+        let short = at("```\nfn main() {}\n```", &mut fonts, 1200);
+        assert!(short.scrollers.is_empty());
+        let src = format!("```\n{}\nshort\n```", "x".repeat(300));
+        let wide = at(&src, &mut fonts, 1200);
+        let s = &wide.scrollers[0];
+        assert!(s.content_w > s.w * 2.0);
+        assert!(s.h > 40.0, "two unwrapped lines at full size: {}", s.h);
+        let c = &wide.codes[0];
+        assert_eq!(wide.scroller_at(c.x + 5.0, c.y + 5.0), Some(0));
+        assert_eq!(wide.scroller_at(c.x - 5.0, c.y + 5.0), None);
     }
 
     #[test]

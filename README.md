@@ -44,7 +44,8 @@ rex-markdown open plan.md     # in Rex: show it in a viewer pane beside this one
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, arrows, mouse wheel | scroll (the wheel moves one row per step) |
+| `j` / `k`, ↑ / ↓, mouse wheel | scroll (the wheel moves one row per step) |
+| ← / →, sideways wheel, shift+wheel | scroll a wide code block sideways (the one under the pointer, or the first in view) |
 | `space` / `b`, PgDn / PgUp | page down / up |
 | `d` / `u` | half page |
 | `g` / `G`, Home / End | top / bottom |

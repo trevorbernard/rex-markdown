@@ -28,6 +28,7 @@ pub fn transmit(out: &mut Vec<u8>, id: u32, w: u32, h: u32, rgba: &[u8]) {
 /// Shows the `src` rect (x, y, w, h) of image `id` as placement `p`, with its
 /// top-left at pixel `(px, py)` of the screen, given the cell size. Re-placing
 /// the same image and placement id moves it.
+#[allow(clippy::too_many_arguments)]
 pub fn place(
     out: &mut Vec<u8>,
     id: u32,
@@ -36,12 +37,13 @@ pub fn place(
     py: u32,
     cell: (u32, u32),
     src: [u32; 4],
+    z: i32,
 ) {
     let (cw, ch) = cell;
     let [sx, sy, sw, sh] = src;
     let _ = write!(
         out,
-        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p={p},x={sx},y={sy},w={sw},h={sh},X={},Y={},C=1\x1b\\",
+        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p={p},x={sx},y={sy},w={sw},h={sh},X={},Y={},z={z},C=1\x1b\\",
         py / ch + 1,
         px / cw + 1,
         px % cw,
@@ -58,12 +60,12 @@ pub fn unplace_part(out: &mut Vec<u8>, id: u32, p: u32) {
     let _ = write!(out, "\x1b_Ga=d,q=2,d=i,i={id},p={p}\x1b\\");
 }
 
-/// Shows all of image `id` at pixel `(px, py)`, above the page tiles.
+/// Shows all of image `id` at pixel `(px, py)`, above the page and code.
 pub fn overlay(out: &mut Vec<u8>, id: u32, px: u32, py: u32, cell: (u32, u32)) {
     let (cw, ch) = cell;
     let _ = write!(
         out,
-        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p=1,X={},Y={},z=1,C=1\x1b\\",
+        "\x1b[{};{}H\x1b_Ga=p,q=1,i={id},p=1,X={},Y={},z=2,C=1\x1b\\",
         py / ch + 1,
         px / cw + 1,
         px % cw,

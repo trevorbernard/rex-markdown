@@ -67,6 +67,11 @@ struct Viewer {
     /// Tiles of the previous layout, reused where their pixels are unchanged.
     retired: HashMap<u32, u32>,
     placed: HashSet<u32>,
+    /// Images of wide code blocks by (scroller key, chunk), the ones placed,
+    /// and each block's sideways offset.
+    sc_images: HashMap<(u64, u32), u32>,
+    sc_placed: HashSet<u32>,
+    sc_off: HashMap<u64, f32>,
     /// Tiles of a replaced layout, freed once the new ones are placed.
     stale: Vec<u32>,
     /// Width and base size the current layout was made for.
@@ -163,6 +168,9 @@ pub fn run(opts: Opts) -> io::Result<()> {
         hashes: HashMap::new(),
         retired: HashMap::new(),
         placed: HashSet::new(),
+        sc_images: HashMap::new(),
+        sc_placed: HashSet::new(),
+        sc_off: HashMap::new(),
         stale: Vec::new(),
         laid: (0, 0.0),
         relayout_at: None,
@@ -316,6 +324,7 @@ impl Viewer {
         );
         self.layout
             .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
+        self.prune_scrollers();
         self.outline.generation += 1;
         self.outline.title = self.name();
         self.outline.sel = None;
@@ -381,6 +390,104 @@ impl Viewer {
         }
         let cwd = std::env::current_dir().ok();
         r.set(&mut self.out, &argv, cwd.as_deref());
+    }
+
+    /// Places the visible part of each wide code block's image at its offset.
+    fn place_scrollers(&mut self, dx: i32) {
+        let (top, area) = (self.scroll as u32, self.area_h());
+        let cell = (self.size.cw as u32, self.size.ch as u32);
+        let width = self.width() as i32;
+        let mut now = HashSet::new();
+        for i in 0..self.layout.scrollers.len() {
+            let s = &self.layout.scrollers[i];
+            let (key, sy, sh, cw) = (s.key, s.y as u32, s.h as u32, s.content_w as i32);
+            let vis_top = top.max(sy);
+            let vis_bot = (top + area).min(sy + sh);
+            let mut x0 = s.x as i32 + dx;
+            let mut sx = self.sc_off.get(&key).copied().unwrap_or(0.0) as i32;
+            let mut w = s.w as i32;
+            if x0 < 0 {
+                sx -= x0;
+                w += x0;
+                x0 = 0;
+            }
+            let w = w.min(width - x0).min(cw - sx);
+            if vis_bot <= vis_top || w <= 0 {
+                continue;
+            }
+            for chunk in (vis_top - sy) / TILE..=(vis_bot - 1 - sy) / TILE {
+                let id = self.ensure_scroller(i, chunk);
+                let c_top = sy + chunk * TILE;
+                let (y0, y1) = (vis_top.max(c_top), vis_bot.min(c_top + TILE));
+                let src = [sx as u32, y0 - c_top, w as u32, y1 - y0];
+                kitty::place(&mut self.out, id, 1, x0 as u32, y0 - top, cell, src, 1);
+                now.insert(id);
+            }
+        }
+        for id in self.sc_placed.difference(&now) {
+            kitty::unplace(&mut self.out, *id);
+        }
+        self.sc_placed = now;
+    }
+
+    fn ensure_scroller(&mut self, i: usize, chunk: u32) -> u32 {
+        let s = &self.layout.scrollers[i];
+        if let Some(id) = self.sc_images.get(&(s.key, chunk)) {
+            return *id;
+        }
+        let (key, w, top) = (s.key, s.content_w as u32, chunk * TILE);
+        let h = TILE.min(s.h as u32 - top);
+        let mut canvas = Canvas::new(w, h, top as i32, None);
+        self.layout.draw_scroller(i, &mut self.fonts, &mut canvas);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        self.sc_images.insert((key, chunk), id);
+        id
+    }
+
+    /// Frees code-block images the current layout no longer has.
+    fn prune_scrollers(&mut self) {
+        let keys: HashSet<u64> = self.layout.scrollers.iter().map(|s| s.key).collect();
+        let gone: Vec<_> = self
+            .sc_images
+            .iter()
+            .filter(|((k, _), _)| !keys.contains(k))
+            .map(|(k, id)| (*k, *id))
+            .collect();
+        for (k, id) in gone {
+            self.sc_images.remove(&k);
+            self.sc_placed.remove(&id);
+            kitty::free(&mut self.out, id);
+        }
+        self.sc_off.retain(|k, _| keys.contains(k));
+    }
+
+    /// Moves wide code block `i` sideways by `by` pixels.
+    fn scroll_code(&mut self, i: usize, by: f32) {
+        let s = &self.layout.scrollers[i];
+        let max = (s.content_w - s.w).max(0.0);
+        let off = self.sc_off.entry(s.key).or_insert(0.0);
+        let new = (*off + by).clamp(0.0, max).round();
+        if new != *off {
+            *off = new;
+            self.dirty = true;
+        }
+    }
+
+    /// The wide code block under cell (x, y), else the first one in view.
+    fn scroller_near(&self, at: Option<(u16, u16)>) -> Option<usize> {
+        if let Some((x, y)) = at {
+            let (px, py) = self.pane_px(x, y);
+            return self
+                .layout
+                .scroller_at(px - self.shift() as f32, py + self.scroll);
+        }
+        let (top, bot) = (self.scroll, self.scroll + self.area_h() as f32);
+        self.layout
+            .scrollers
+            .iter()
+            .position(|s| s.y + s.h > top && s.y < bot)
     }
 
     fn ensure_tile(&mut self, t: u32) -> u32 {
@@ -455,7 +562,7 @@ impl Viewer {
                 }
                 n += 1;
                 let src = [sx, y0 - tile_top, w, y1 - y0];
-                kitty::place(&mut self.out, id, n, px, y0 - top, cell, src);
+                kitty::place(&mut self.out, id, n, px, y0 - top, cell, src, 0);
             }
             for p in n + 1..=self.parts.insert(t, n).unwrap_or(0) {
                 kitty::unplace_part(&mut self.out, id, p);
@@ -469,6 +576,7 @@ impl Viewer {
             self.parts.remove(t);
         }
         self.placed = now;
+        self.place_scrollers(dx);
         for id in std::mem::take(&mut self.stale) {
             self.free_image(id);
         }
@@ -889,6 +997,18 @@ impl Viewer {
             // so the page tracks the finger.
             Key::WheelDown => self.set_scroll(s + self.size.ch as f32),
             Key::WheelUp => self.set_scroll(s - self.size.ch as f32),
+            Key::WheelLeft(..) | Key::WheelRight(..) | Key::Left | Key::Right => {
+                let ch = self.size.ch as f32;
+                let (at, step) = match k {
+                    Key::WheelLeft(x, y) => (Some((x, y)), -ch),
+                    Key::WheelRight(x, y) => (Some((x, y)), ch),
+                    Key::Left => (None, -ch * 3.0),
+                    _ => (None, ch * 3.0),
+                };
+                if let Some(i) = self.scroller_near(at) {
+                    self.scroll_code(i, step);
+                }
+            }
             Key::Char(' ') | Key::PageDown | Key::Ctrl('f') => self.set_scroll(s + page),
             Key::Char('b') | Key::PageUp | Key::Ctrl('b') => self.set_scroll(s - page),
             Key::Char('d') | Key::Ctrl('d') => self.set_scroll(s + page / 2.0),
@@ -959,6 +1079,10 @@ impl Viewer {
                 }
             }
             Key::ImageGone(id) if self.outline.lost(id) => {}
+            Key::ImageGone(id) if self.sc_images.values().any(|i| *i == id) => {
+                self.sc_images.retain(|_, i| *i != id);
+                self.sc_placed.remove(&id);
+            }
             Key::ImageGone(id) => {
                 if let Some(t) = self
                     .tiles
@@ -1115,6 +1239,7 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
     let h = layout.height.ceil() as u32;
     let mut canvas = Canvas::new(width, h, 0, theme.bg);
     layout.draw(&mut fonts, &mut canvas);
+    layout.draw_scrollers(&mut fonts, &mut canvas);
     let t3 = Instant::now();
     eprintln!(
         "fonts {:?} layout {:?} raster {:?} ({width}x{h})",

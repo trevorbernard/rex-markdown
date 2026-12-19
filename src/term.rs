@@ -215,6 +215,11 @@ pub enum Key {
     Esc,
     WheelUp,
     WheelDown,
+    /// Sideways wheel or shift+wheel at cell (x, y).
+    WheelLeft(u16, u16),
+    WheelRight(u16, u16),
+    Left,
+    Right,
     Click(u16, u16),
     FocusIn,
     FocusOut,
@@ -328,6 +333,8 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
     let key = match (fin, params) {
         (b'A', _) => Some(Key::Up),
         (b'B', _) => Some(Key::Down),
+        (b'C', _) => Some(Key::Right),
+        (b'D', _) => Some(Key::Left),
         (b'H', _) => Some(Key::Home),
         (b'F', _) => Some(Key::End),
         (b'I', "") => Some(Key::FocusIn),
@@ -341,6 +348,8 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
             match n.as_slice() {
                 [64, ..] => Some(Key::WheelUp),
                 [65, ..] => Some(Key::WheelDown),
+                [66 | 68 | 70, x, y] => Some(Key::WheelLeft(*x, *y)),
+                [67 | 69 | 71, x, y] => Some(Key::WheelRight(*x, *y)),
                 [0, x, y] => Some(Key::Click(*x, *y)),
                 [35, x, y] => Some(Key::Move(*x, *y)),
                 _ => None,
@@ -357,7 +366,7 @@ mod tests {
 
     #[test]
     fn keys() {
-        let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[<35;4;5M\x1b[6~\x1b[I\x1b[".to_vec();
+        let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[<35;4;5M\x1b[<67;7;8M\x1b[<68;1;2M\x1b[D\x1b[6~\x1b[I\x1b[".to_vec();
         let k = parse_keys(&mut b);
         assert_eq!(
             k,
@@ -367,6 +376,9 @@ mod tests {
                 Key::WheelDown,
                 Key::Click(10, 2),
                 Key::Move(4, 5),
+                Key::WheelRight(7, 8),
+                Key::WheelLeft(1, 2),
+                Key::Left,
                 Key::PageDown,
                 Key::FocusIn
             ]
