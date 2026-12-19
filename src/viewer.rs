@@ -20,6 +20,8 @@ use crate::theme::{Config, Theme};
 use crate::watch::Watch;
 
 const TILE: u32 = 512;
+/// Marks a scrollbar thumb in `sc_images` keys, beside text chunk numbers.
+const THUMB: u32 = 1 << 31;
 const POLL: Duration = Duration::from_millis(250);
 /// Frame interval while text types in.
 const FRAME: Duration = Duration::from_millis(16);
@@ -403,8 +405,19 @@ impl Viewer {
             let (key, sy, sh, cw) = (s.key, s.y as u32, s.h as u32, s.content_w as i32);
             let vis_top = top.max(sy);
             let vis_bot = (top + area).min(sy + sh);
+            let off = self.sc_off.get(&key).copied().unwrap_or(0.0);
+            let (by, bh, tw) = (s.bar_y as u32, s.bar as u32, s.thumb_w() as u32);
+            let tx = s.x as i32 + dx + s.thumb_x(off) as i32;
+            let (b_top, b_bot) = (top.max(by), (top + area).min(by + bh));
+            if b_bot > b_top && tx >= 0 {
+                let id = self.ensure_thumb(i);
+                let src = [0, b_top - by, tw, b_bot - b_top];
+                kitty::place(&mut self.out, id, 1, tx as u32, b_top - top, cell, src, 1);
+                now.insert(id);
+            }
+            let s = &self.layout.scrollers[i];
             let mut x0 = s.x as i32 + dx;
-            let mut sx = self.sc_off.get(&key).copied().unwrap_or(0.0) as i32;
+            let mut sx = off as i32;
             let mut w = s.w as i32;
             if x0 < 0 {
                 sx -= x0;
@@ -443,6 +456,23 @@ impl Viewer {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         kitty::transmit(&mut self.out, id, w, h, &canvas.data);
         self.sc_images.insert((key, chunk), id);
+        id
+    }
+
+    /// Scroller `i`'s scrollbar thumb, kept with its text images.
+    fn ensure_thumb(&mut self, i: usize) -> u32 {
+        let s = &self.layout.scrollers[i];
+        let (w, h) = (s.thumb_w() as u32, s.bar as u32);
+        let k = (s.key, THUMB | w);
+        if let Some(id) = self.sc_images.get(&k) {
+            return *id;
+        }
+        let mut canvas = Canvas::new(w, h, 0, None);
+        s.draw_thumb(&mut canvas, 0.0, 0.0);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        self.sc_images.insert(k, id);
         id
     }
 

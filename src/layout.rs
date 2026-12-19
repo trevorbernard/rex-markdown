@@ -143,8 +143,32 @@ pub struct Scroller {
     pub content_w: f32,
     /// Identifies the rendered pixels: text, colours and size.
     pub key: u64,
+    /// Top and thickness of the scrollbar track below the text.
+    pub bar_y: f32,
+    pub bar: f32,
     buf: Buffer,
     color: Rgb,
+}
+
+impl Scroller {
+    /// Thumb width: the window's share of the content, at least 4 bar heights.
+    pub fn thumb_w(&self) -> f32 {
+        (self.w * self.w / self.content_w)
+            .max(self.bar * 4.0)
+            .round()
+    }
+
+    /// Thumb x within the track at sideways offset `off`.
+    pub fn thumb_x(&self, off: f32) -> f32 {
+        let max = (self.content_w - self.w).max(1.0);
+        ((off / max).clamp(0.0, 1.0) * (self.w - self.thumb_w())).round()
+    }
+
+    pub fn draw_thumb(&self, canvas: &mut Canvas, x: f32, y: f32) {
+        let c = self.color;
+        let (w, h) = (self.thumb_w(), self.bar);
+        canvas.round_rect(x, y, w, h, h / 2.0, [c[0], c[1], c[2], 96]);
+    }
 }
 
 /// Top-level blocks that changed since a baseline, by index into `Doc::blocks`.
@@ -715,7 +739,15 @@ impl<'a> Ctx<'a> {
         let natural = buf_width(&buf);
         let (x, w) = self.breakout(x, w, natural.ceil() + 2.0 * pad);
         let avail = w - 2.0 * pad;
-        let h = buf_height(&buf) + 2.0 * pad;
+        let scrolls = natural > avail;
+        let bar = (self.base * 0.16).max(2.0).round();
+        // A scrolling block gets a lane for its bar below the text.
+        let below = if scrolls {
+            bar * 2.5 + (bar * 3.0 - pad).max(0.0)
+        } else {
+            0.0
+        };
+        let h = buf_height(&buf) + 2.0 * pad + below;
         if let Some(bg) = bg {
             self.out.codes.push(CodeBlock {
                 x,
@@ -737,19 +769,32 @@ impl<'a> Ctx<'a> {
                 },
             );
         }
-        if natural > avail {
+        if scrolls {
             let mut hasher = DefaultHasher::new();
             for s in &span {
                 (&s.text, s.style.color).hash(&mut hasher);
             }
             (st.size.to_bits(), st.line.to_bits(), fg).hash(&mut hasher);
+            let (sx, sw) = ((x + pad).round(), avail.floor());
+            let bar_y = (y + h - (pad + below) / 2.0 - bar / 2.0).round();
+            let track = Item::Rect {
+                x: sx,
+                y: bar_y,
+                w: sw,
+                h: bar,
+                r: bar / 2.0,
+                color: [fg[0], fg[1], fg[2], 22],
+            };
+            self.push(bar_y, bar_y + bar, track);
             self.out.scrollers.push(Scroller {
-                x: (x + pad).round(),
+                x: sx,
                 y: (y + pad).round(),
-                w: avail.floor(),
+                w: sw,
                 h: buf_height(&buf).ceil(),
                 content_w: natural.ceil(),
                 key: hasher.finish(),
+                bar_y,
+                bar,
                 buf,
                 color: fg,
             });
@@ -1436,6 +1481,7 @@ impl Layout {
                     canvas.blend(ox + x, oy + y, [p[0], p[1], p[2]], p[3]);
                 }
             }
+            s.draw_thumb(canvas, s.x, s.bar_y);
         }
     }
 
