@@ -1,6 +1,9 @@
+use std::ffi::{CStr, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -21,9 +24,30 @@ pub struct Size {
     pub ch: u16,
 }
 
+/// The terminal's own device (`/dev/ttysNNN`), from whichever standard stream
+/// is attached to it. macOS `poll` rejects `/dev/tty` itself (POLLNVAL), so
+/// input would never be seen there; elsewhere `/dev/tty` is fine.
+fn device() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    (0..3).find_map(|fd| {
+        let mut buf = [0u8; 1024];
+        // SAFETY: `buf` is writable for the length given; `ttyname_r` fails
+        // cleanly on a descriptor that is closed or not a terminal.
+        let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        let name = CStr::from_bytes_until_nul(&buf).ok()?;
+        (rc == 0).then(|| PathBuf::from(OsStr::from_bytes(name.to_bytes())))
+    })
+}
+
 impl Tty {
     pub fn open() -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        let open = |path: &Path| OpenOptions::new().read(true).write(true).open(path);
+        let file = match device().map(|p| open(&p)) {
+            Some(Ok(f)) => f,
+            _ => open(Path::new("/dev/tty"))?,
+        };
         let saved = termios::tcgetattr(&file)?;
         let mut raw = saved.clone();
         raw.make_raw();
