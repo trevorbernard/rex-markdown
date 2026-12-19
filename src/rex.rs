@@ -234,12 +234,53 @@ impl Control {
     }
 }
 
+/// Control files this old with no viewer registered belong to nothing: a
+/// starting viewer registers within seconds of its `.target` being written.
+const ORPHAN_AGE: Duration = Duration::from_secs(60);
+
+/// Removes what viewers that died without cleaning up (a crash, SIGKILL) left
+/// in the control directory: pid files naming a dead process, then any other
+/// file of a pane with no pid file once it is `ORPHAN_AGE` old.
+fn sweep(dir: &Path) {
+    let files = || {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+    };
+    for pid_file in files().filter(|p| p.extension().is_some_and(|e| e == "pid")) {
+        let pid = fs::read_to_string(&pid_file).ok().and_then(|s| {
+            let pid = s.lines().next()?.trim().parse::<i32>().ok()?;
+            rustix::process::Pid::from_raw(pid)
+        });
+        let dead = match pid {
+            Some(pid) => rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH),
+            None => true,
+        };
+        if dead {
+            let _ = fs::remove_file(pid_file);
+        }
+    }
+    for file in files().filter(|p| p.extension().is_some_and(|e| e != "pid")) {
+        let old = fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m.elapsed().is_ok_and(|a| a >= ORPHAN_AGE));
+        if old && !file.with_extension("pid").exists() {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 /// Shows `doc` in the viewer pane beside the caller's pane, starting one if needed.
 pub fn open(doc: &Path) -> Result<(), String> {
     let block = std::env::var("REX_BLOCK")
         .map_err(|_| "not in a Rex pane (REX_BLOCK unset)".to_string())?;
     let doc = fs::canonicalize(doc).map_err(|e| format!("{}: {e}", doc.display()))?;
     let ctl = Control::for_block(&block).map_err(|e| e.to_string())?;
+    if let Some(dir) = ctl.target.parent() {
+        sweep(dir);
+    }
     ctl.write_target(&doc).map_err(|e| e.to_string())?;
     if ctl.viewer_alive() || !ctl.claim_spawn() {
         return Ok(());
@@ -348,6 +389,42 @@ mod tests {
         c.register();
         c.unregister();
         assert!(!c.target.exists() && !c.pid_file().exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sweep_removes_files_of_dead_viewers() {
+        let dir = std::env::temp_dir().join(format!("{APP}-sweep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let age = |name: &str| {
+            let f = fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            f.set_modified(SystemTime::now() - ORPHAN_AGE * 2).unwrap();
+        };
+        let put = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+        put("live.pid", &format!("{}\n", std::process::id()));
+        put("live.target", "/a.md\n");
+        age("live.target");
+        put("crashed.pid", &format!("{dead}\nblock:x\n"));
+        put("crashed.target", "/a.md\n");
+        age("crashed.target");
+        put("quit.target", "/a.md\n");
+        put("quit.lock", "");
+        age("quit.target");
+        age("quit.lock");
+        put("starting.target", "/a.md\n");
+        sweep(&dir);
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["live.pid", "live.target", "starting.target"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
