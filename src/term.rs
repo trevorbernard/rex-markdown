@@ -4,12 +4,20 @@ use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, Termios};
 
 use crate::canvas::Rgb;
+
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// A SIGHUP or SIGTERM has arrived since `Tty::wake_on_signals`.
+pub fn terminated() -> bool {
+    TERMINATED.load(Ordering::Relaxed)
+}
 
 pub struct Tty {
     pub file: File,
@@ -96,15 +104,24 @@ impl Tty {
         }
     }
 
-    /// Installs a SIGWINCH handler without SA_RESTART, so a resize interrupts `wait`.
-    pub fn wake_on_resize(&self) {
+    /// Installs handlers without SA_RESTART, so a signal interrupts `wait`:
+    /// SIGWINCH for resizes, and SIGHUP/SIGTERM (a closed pane, a kill), which
+    /// set `terminated` so the viewer can clean up instead of dying in place.
+    pub fn wake_on_signals(&self) {
         extern "C" fn noop(_: libc::c_int) {}
-        // SAFETY: the handler does nothing, so it is async-signal-safe.
+        extern "C" fn term(_: libc::c_int) {
+            TERMINATED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: the handlers do nothing or store to an atomic, so they are
+        // async-signal-safe.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = noop as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_sigaction = noop as extern "C" fn(libc::c_int) as libc::sighandler_t;
             libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
+            sa.sa_sigaction = term as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         }
     }
 
@@ -142,6 +159,9 @@ impl Tty {
     pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
         let mut tmp = [0u8; 4096];
         let n = self.file.read(&mut tmp)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         buf.extend_from_slice(&tmp[..n]);
         Ok(())
     }

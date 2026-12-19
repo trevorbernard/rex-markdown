@@ -220,12 +220,16 @@ impl Control {
         let _ = fs::remove_file(self.lock_file());
     }
 
+    /// Removes this viewer's control files, unless another viewer has taken
+    /// them over.
     pub fn unregister(&self) {
         let ours = fs::read_to_string(self.pid_file()).is_ok_and(|s| {
             s.lines().next().map(str::trim) == Some(&std::process::id().to_string())
         });
         if ours {
             let _ = fs::remove_file(self.pid_file());
+            let _ = fs::remove_file(&self.target);
+            let _ = fs::remove_file(self.lock_file());
         }
     }
 }
@@ -328,6 +332,23 @@ mod tests {
         let want: String = want.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(mac, want);
         assert!(rest.contains(":argv=cmV4LW1hcmtkb3du,L2EubWQ="));
+    }
+
+    #[test]
+    fn unregister_removes_only_its_own_files() {
+        let dir = std::env::temp_dir().join(format!("{APP}-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let c = Control {
+            target: dir.join("b.target"),
+        };
+        c.write_target(Path::new("/a.md")).unwrap();
+        fs::write(c.pid_file(), "1\nblock:other\n").unwrap();
+        c.unregister();
+        assert!(c.target.exists() && c.pid_file().exists());
+        c.register();
+        c.unregister();
+        assert!(!c.target.exists() && !c.pid_file().exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

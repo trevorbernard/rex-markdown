@@ -142,7 +142,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let doc = doc::parse(&src);
     let warming = highlight::warm(highlight::missing(&doc));
     let mut tty = Tty::open()?;
-    tty.wake_on_resize();
+    tty.wake_on_signals();
     let replies = tty.query();
     let config = Config::load();
     let theme = config.theme(replies.fg, replies.bg);
@@ -1155,6 +1155,9 @@ impl Viewer {
             };
             let warming = self.warming.as_ref().map(|w| w.as_fd());
             let (key, ready) = self.tty.wait_with(timeout, &[self.watch.fd(), warming]);
+            if term::terminated() {
+                return Ok(());
+            }
             if ready[0] && self.watch.drain() {
                 self.poll_files();
             }
@@ -1230,7 +1233,9 @@ impl Viewer {
         }
         self.outline.free(&mut self.out);
         rex::status_clear(&mut self.out);
-        if let Some(r) = &self.resume {
+        // A viewer ended by a signal (its pane or the server going away) keeps
+        // its resume entry, as it did when the signal killed it outright.
+        if let Some(r) = self.resume.as_ref().filter(|_| !term::terminated()) {
             r.clear(&mut self.out);
         }
         self.out
