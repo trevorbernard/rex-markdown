@@ -3,10 +3,10 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 pub const APP: &str = "rex-markdown";
 const TOKEN: &str = "OSC7577_TOKEN";
-/// `rex block inspect` exit status for a block that no longer exists.
-const BLOCK_NOT_FOUND: i32 = 3;
+/// The rex CLI's documented exit status for a target that was not found.
+const TARGET_NOT_FOUND: i32 = 3;
 
 fn b64(s: &str) -> String {
     STANDARD.encode(s)
@@ -101,20 +101,25 @@ pub fn open_url(url: &str) -> io::Result<()> {
     }
 }
 
+fn make_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 fn ctl_dir() -> io::Result<PathBuf> {
     let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) => PathBuf::from(d).join(APP),
         None => std::env::temp_dir().join(format!("{APP}-{}", rustix::process::getuid().as_raw())),
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    make_dir(&dir)?;
     Ok(dir)
 }
 
 /// Files that tie a viewer to the pane that asked for it: `.target` holds the
-/// document to show, `.pid` the viewer's pid.
+/// document to show, `.viewer` the block ID of the viewer's own pane. Rex is
+/// the source of truth for whether that pane, and so the viewer, still exists.
 pub struct Control {
     pub target: PathBuf,
 }
@@ -136,12 +141,8 @@ impl Control {
         })
     }
 
-    pub fn pid_file(&self) -> PathBuf {
-        self.target.with_extension("pid")
-    }
-
-    fn lock_file(&self) -> PathBuf {
-        self.target.with_extension("lock")
+    fn viewer_file(&self) -> PathBuf {
+        self.target.with_extension("viewer")
     }
 
     pub fn read_target(&self) -> Option<PathBuf> {
@@ -156,120 +157,64 @@ impl Control {
         fs::rename(tmp, &self.target)
     }
 
-    /// The registered viewer is running and its pane still exists. A viewer
-    /// whose pane Rex dropped without ending it is stopped, so the caller
-    /// opens a fresh pane instead of retargeting an invisible one.
+    fn viewer(&self) -> Option<String> {
+        let s = fs::read_to_string(self.viewer_file()).ok()?;
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    fn set_viewer(&self, block: &str) -> io::Result<()> {
+        fs::write(self.viewer_file(), format!("{block}\n"))
+    }
+
+    /// Serializes `open`s until the returned file is dropped, so two of them
+    /// can't both start a viewer. The kernel releases the lock if its holder
+    /// dies, so it never goes stale.
+    fn lock(&self) -> io::Result<fs::File> {
+        let dir = fs::File::open(self.target.parent().unwrap_or(Path::new(".")))?;
+        rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(dir)
+    }
+
+    /// Rex closes a pane when its program exits, so a live viewer pane means a
+    /// live viewer. If Rex can't be asked, assume it is, rather than open a
+    /// second one.
     fn viewer_alive(&self) -> bool {
-        let Ok(text) = fs::read_to_string(self.pid_file()) else {
+        let Some(block) = self.viewer() else {
             return false;
-        };
-        let mut lines = text.lines();
-        let Some(pid) = lines
-            .next()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .and_then(rustix::process::Pid::from_raw)
-        else {
-            return false;
-        };
-        if rustix::process::test_kill_process(pid).is_err() {
-            return false;
-        }
-        let Some(block) = lines.next().map(str::trim).filter(|b| !b.is_empty()) else {
-            return true;
         };
         let gone = Command::new("rex")
-            .args(["block", "inspect", block])
+            .args(["block", "inspect", &block])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.code() == Some(BLOCK_NOT_FOUND));
-        if gone {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-            let _ = fs::remove_file(self.pid_file());
-        }
+            .is_ok_and(|s| s.code() == Some(TARGET_NOT_FOUND));
         !gone
     }
 
-    /// True if this caller should start the viewer; false if another started one
-    /// in the last few seconds.
-    fn claim_spawn(&self) -> bool {
-        let lock = self.lock_file();
-        if let Ok(meta) = fs::metadata(&lock) {
-            let age = meta.modified().ok().and_then(|m| m.elapsed().ok());
-            if age.is_some_and(|a| a < Duration::from_secs(5)) {
-                return false;
-            }
-            let _ = fs::remove_file(&lock);
+    /// Records the viewer's own pane, `block`. `open` already did, but a viewer
+    /// that Rex resumes after a reboot finds the directory gone.
+    pub fn register(&self, block: &str) {
+        if let Some(dir) = self.target.parent() {
+            let _ = make_dir(dir);
         }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&lock)
-            .is_ok()
+        let _ = self.set_viewer(block);
     }
 
-    /// Records this viewer's pid and its own pane.
-    pub fn register(&self) {
-        let block = std::env::var("REX_BLOCK").unwrap_or_default();
-        let _ = fs::write(
-            self.pid_file(),
-            format!("{}\n{block}\n", std::process::id()),
-        );
-        let _ = fs::remove_file(self.lock_file());
-    }
-
-    /// Removes this viewer's control files, unless another viewer has taken
-    /// them over.
-    pub fn unregister(&self) {
-        let ours = fs::read_to_string(self.pid_file()).is_ok_and(|s| {
-            s.lines().next().map(str::trim) == Some(&std::process::id().to_string())
-        });
-        if ours {
-            let _ = fs::remove_file(self.pid_file());
+    /// Removes the control files of the viewer in `block`, unless another
+    /// viewer has taken them over.
+    pub fn unregister(&self, block: &str) {
+        if self.viewer().as_deref() == Some(block) {
+            let _ = fs::remove_file(self.viewer_file());
             let _ = fs::remove_file(&self.target);
-            let _ = fs::remove_file(self.lock_file());
         }
     }
 }
 
-/// Control files this old with no viewer registered belong to nothing: a
-/// starting viewer registers within seconds of its `.target` being written.
-const ORPHAN_AGE: Duration = Duration::from_secs(60);
-
-/// Removes what viewers that died without cleaning up (a crash, SIGKILL) left
-/// in the control directory: pid files naming a dead process, then any other
-/// file of a pane with no pid file once it is `ORPHAN_AGE` old.
-fn sweep(dir: &Path) {
-    let files = || {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-    };
-    for pid_file in files().filter(|p| p.extension().is_some_and(|e| e == "pid")) {
-        let pid = fs::read_to_string(&pid_file).ok().and_then(|s| {
-            let pid = s.lines().next()?.trim().parse::<i32>().ok()?;
-            rustix::process::Pid::from_raw(pid)
-        });
-        let dead = match pid {
-            Some(pid) => rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH),
-            None => true,
-        };
-        if dead {
-            let _ = fs::remove_file(pid_file);
-        }
-    }
-    for file in files().filter(|p| p.extension().is_some_and(|e| e != "pid")) {
-        let old = fs::metadata(&file)
-            .and_then(|m| m.modified())
-            .is_ok_and(|m| m.elapsed().is_ok_and(|a| a >= ORPHAN_AGE));
-        if old && !file.with_extension("pid").exists() {
-            let _ = fs::remove_file(file);
-        }
-    }
+fn split_block_id(json: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    v["block_ids"][0].as_str().map(str::to_owned)
 }
 
 /// Shows `doc` in the viewer pane beside the caller's pane, starting one if needed.
@@ -278,16 +223,14 @@ pub fn open(doc: &Path) -> Result<(), String> {
         .map_err(|_| "not in a Rex pane (REX_BLOCK unset)".to_string())?;
     let doc = fs::canonicalize(doc).map_err(|e| format!("{}: {e}", doc.display()))?;
     let ctl = Control::for_block(&block).map_err(|e| e.to_string())?;
-    if let Some(dir) = ctl.target.parent() {
-        sweep(dir);
-    }
+    let _lock = ctl.lock().map_err(|e| e.to_string())?;
     ctl.write_target(&doc).map_err(|e| e.to_string())?;
-    if ctl.viewer_alive() || !ctl.claim_spawn() {
+    if ctl.viewer_alive() {
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let cwd = doc.parent().unwrap_or(Path::new("/"));
-    let status = Command::new("rex")
+    let out = Command::new("rex")
         .arg("split")
         .args([
             "-b",
@@ -296,6 +239,7 @@ pub fn open(doc: &Path) -> Result<(), String> {
             "--focus=false",
             "--label",
             "Markdown",
+            "--json",
         ])
         .arg("-c")
         .arg(cwd)
@@ -306,14 +250,14 @@ pub fn open(doc: &Path) -> Result<(), String> {
         .arg(&doc)
         .env_remove(TOKEN)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .map_err(|e| format!("rex: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(ctl.lock_file());
-        return Err(format!("rex split failed: {status}"));
+    if !out.status.success() {
+        return Err(format!("rex split failed: {}", out.status));
     }
-    Ok(())
+    let viewer = split_block_id(&out.stdout).ok_or("rex split printed no block ID")?;
+    ctl.set_viewer(&viewer).map_err(|e| e.to_string())
 }
 
 pub fn is_markdown(p: &Path) -> bool {
@@ -383,49 +327,31 @@ mod tests {
             target: dir.join("b.target"),
         };
         c.write_target(Path::new("/a.md")).unwrap();
-        fs::write(c.pid_file(), "1\nblock:other\n").unwrap();
-        c.unregister();
-        assert!(c.target.exists() && c.pid_file().exists());
-        c.register();
-        c.unregister();
-        assert!(!c.target.exists() && !c.pid_file().exists());
+        c.register("block:other");
+        c.unregister("block:mine");
+        assert!(c.target.exists() && c.viewer_file().exists());
+        c.register("block:mine");
+        c.unregister("block:mine");
+        assert!(!c.target.exists() && !c.viewer_file().exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn sweep_removes_files_of_dead_viewers() {
-        let dir = std::env::temp_dir().join(format!("{APP}-sweep-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let mut child = Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        let age = |name: &str| {
-            let f = fs::File::options()
-                .write(true)
-                .open(dir.join(name))
-                .unwrap();
-            f.set_modified(SystemTime::now() - ORPHAN_AGE * 2).unwrap();
+    fn register_recreates_a_missing_directory() {
+        let dir = std::env::temp_dir().join(format!("{APP}-gone-{}", std::process::id()));
+        let c = Control {
+            target: dir.join("b.target"),
         };
-        let put = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
-        put("live.pid", &format!("{}\n", std::process::id()));
-        put("live.target", "/a.md\n");
-        age("live.target");
-        put("crashed.pid", &format!("{dead}\nblock:x\n"));
-        put("crashed.target", "/a.md\n");
-        age("crashed.target");
-        put("quit.target", "/a.md\n");
-        put("quit.lock", "");
-        age("quit.target");
-        age("quit.lock");
-        put("starting.target", "/a.md\n");
-        sweep(&dir);
-        let mut left: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left, ["live.pid", "live.target", "starting.target"]);
+        c.register("block:mine");
+        assert_eq!(c.viewer().as_deref(), Some("block:mine"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn split_output_names_the_new_block() {
+        let json = br#"{"anchor_id":"block:a","block_ids":["block:b"],"split_ids":["split:c"],"revision":1}"#;
+        assert_eq!(split_block_id(json).as_deref(), Some("block:b"));
+        assert_eq!(split_block_id(b"{}"), None);
     }
 
     #[test]

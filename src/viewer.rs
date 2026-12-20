@@ -201,10 +201,10 @@ pub fn run(opts: Opts) -> io::Result<()> {
         },
         config,
     };
-    v.rewatch();
-    if let Some((c, _)) = &v.control {
-        c.register();
+    if let (Some((c, _)), Some(block)) = (&v.control, own_block()) {
+        c.register(&block);
     }
+    v.rewatch();
     v.out
         .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J");
     // The first paint waits briefly for highlighters; later ones recolour.
@@ -1241,10 +1241,14 @@ impl Viewer {
         self.out
             .extend_from_slice(b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l");
         self.flush();
-        if let Some((c, _)) = &self.control {
-            c.unregister();
+        if let (Some((c, _)), Some(block)) = (&self.control, own_block()) {
+            c.unregister(&block);
         }
     }
+}
+
+fn own_block() -> Option<String> {
+    std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty())
 }
 
 /// Renders the whole document to a PNG, for checking output without a terminal.
