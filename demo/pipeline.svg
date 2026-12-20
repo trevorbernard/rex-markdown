@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="96" viewBox="0 0 640 96">
+  <g fill="#8aadf41f" stroke="#8aadf4" stroke-width="1.5">
+    <rect x="1" y="24" width="130" height="48" rx="10"/>
+    <rect x="170" y="24" width="130" height="48" rx="10"/>
+    <rect x="339" y="24" width="130" height="48" rx="10"/>
+    <rect x="508" y="24" width="131" height="48" rx="10" fill="#a6da951f" stroke="#a6da95"/>
+  </g>
+  <g fill="none" stroke="#939ab7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M139 48h23m-6-5 6 5-6 5"/>
+    <path d="M308 48h23m-6-5 6 5-6 5"/>
+    <path d="M477 48h23m-6-5 6 5-6 5"/>
+  </g>
+  <g fill="#cad3f5" font-family="Inter" font-size="15" text-anchor="middle">
+    <text x="66" y="53">markdown</text>
+    <text x="235" y="53">layout</text>
+    <text x="404" y="53">raster</text>
+    <text x="573" y="53">kitty graphics</text>
+  </g>
+</svg>
