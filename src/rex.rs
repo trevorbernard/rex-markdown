@@ -56,7 +56,11 @@ impl Resume {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let body = format!("pid={}:time={now}:{keys}", std::process::id());
+        self.report_at(out, keys, std::process::id(), now);
+    }
+
+    fn report_at(&self, out: &mut Vec<u8>, keys: &str, pid: u32, now: u64) {
+        let body = format!("pid={pid}:time={now}:{keys}");
         let mac = Sha256::digest(format!("{body}:{}", self.token));
         let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
         let _ = write!(out, "\x1b]7577;{body}:mac={hex}\x1b\\");
@@ -302,21 +306,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_mac_matches_spec_shape() {
+    fn resume_report_carries_the_mac_of_its_body_and_token() {
         let r = Resume {
             token: "dummy-token-replace-me".into(),
         };
         let mut out = Vec::new();
-        r.set(&mut out, &["rex-markdown".into(), "/a.md".into()], None);
+        let keys = "argv=cmV4LW1hcmtkb3du,L2EubWQ=";
+        r.report_at(&mut out, keys, 42, 1_700_000_000);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\x1b]7577;pid=42:time=1700000000:argv=cmV4LW1hcmtkb3du,L2EubWQ=\
+             :mac=267ff877d797a69ad4c49bf52b607bc735a3151b25730e90fedcfc3dd355172f\x1b\\"
+        );
+    }
+
+    #[test]
+    fn resume_argv_is_base64_per_argument() {
+        let r = Resume {
+            token: "dummy-token-replace-me".into(),
+        };
+        let mut out = Vec::new();
+        let argv = ["rex-markdown".to_string(), "/a.md".to_string()];
+        r.set(&mut out, &argv, Some(Path::new("/tmp")));
         let s = String::from_utf8(out).unwrap();
-        let body = s
-            .trim_start_matches("\x1b]7577;")
-            .trim_end_matches("\x1b\\");
-        let (rest, mac) = body.rsplit_once(":mac=").unwrap();
-        let want = Sha256::digest(format!("{rest}:dummy-token-replace-me"));
-        let want: String = want.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(mac, want);
-        assert!(rest.contains(":argv=cmV4LW1hcmtkb3du,L2EubWQ="));
+        assert!(
+            s.contains(":argv=cmV4LW1hcmtkb3du,L2EubWQ=:cwd=L3RtcA==:mac="),
+            "{s}"
+        );
+        out = Vec::new();
+        r.set(&mut out, &["bad\x07arg".to_string()], None);
+        assert!(String::from_utf8(out).unwrap().contains(":clear=1:mac="));
     }
 
     #[test]

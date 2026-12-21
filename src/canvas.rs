@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 pub type Rgb = [u8; 3];
 pub type Rgba = [u8; 4];
 
@@ -34,25 +36,18 @@ impl Canvas {
             return;
         }
         let i = ((y * self.w + x) * 4) as usize;
-        let px = &mut self.data[i..i + 4];
-        let (sa, da) = (a as u32, px[3] as u32);
-        if sa == 255 || da == 0 {
-            px.copy_from_slice(&[c[0], c[1], c[2], a]);
+        over(&mut self.data[i..i + 4], c, a);
+    }
+
+    fn fill(&mut self, y: i32, x0: i32, x1: i32, c: Rgba) {
+        if c[3] == 0 || x1 <= x0 {
             return;
         }
-        if da == 255 {
-            for k in 0..3 {
-                px[k] = ((c[k] as u32 * sa + px[k] as u32 * (255 - sa) + 127) / 255) as u8;
-            }
-            return;
+        let row = ((y - self.y0) * self.w * 4) as usize;
+        let span = &mut self.data[row + x0 as usize * 4..row + x1 as usize * 4];
+        for px in span.chunks_exact_mut(4) {
+            over(px, [c[0], c[1], c[2]], c[3]);
         }
-        // General "over": out_a = sa + da(1 - sa), colours weighted by contribution.
-        let dw = da * (255 - sa) / 255;
-        let oa = sa + dw;
-        for k in 0..3 {
-            px[k] = ((c[k] as u32 * sa + px[k] as u32 * dw + oa / 2) / oa) as u8;
-        }
-        px[3] = oa as u8;
     }
 
     #[inline]
@@ -66,7 +61,7 @@ impl Canvas {
 
     /// Anti-aliased rounded rectangle, clipped to the strip.
     pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
-        self.shape(x, y, w, h, None, |px, py| rr_cov(px, py, x, y, w, h, r), c);
+        self.rounded(x, y, w, h, r, c, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -80,8 +75,44 @@ impl Canvas {
         c: Rgba,
         hole: Hole,
     ) {
-        let cov = |px, py| rr_cov(px, py, x, y, w, h, r);
-        self.shape(x, y, w, h, Some(hole), cov, c);
+        self.rounded(x, y, w, h, r, c, Some(hole));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba, hole: Option<Hole>) {
+        let Some((xs, ys)) = self.clip(x, y, w, h) else {
+            return;
+        };
+        let core = solid_core(x, y, w, h, r);
+        for py in ys {
+            let (left, right) = match hole {
+                Some(o) if (o.y0..o.y1).contains(&py) && o.x0 < o.x1 => {
+                    (o.x0.clamp(xs.start, xs.end), o.x1.clamp(xs.start, xs.end))
+                }
+                _ => (xs.end, xs.end),
+            };
+            let solid = (core.y0..core.y1).contains(&py) && core.x0 < core.x1;
+            for (lo, hi) in [(xs.start, left), (right, xs.end)] {
+                let (s0, s1) = if solid && lo < hi {
+                    (core.x0.clamp(lo, hi), core.x1.clamp(lo, hi))
+                } else {
+                    (hi, hi)
+                };
+                for px in (lo..s0).chain(s1..hi) {
+                    let cov = rr_cov(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
+                    self.cover(px, py, c, cov);
+                }
+                self.fill(py, s0, s1, c);
+            }
+        }
+    }
+
+    fn clip(&self, x: f32, y: f32, w: f32, h: f32) -> Option<(Range<i32>, Range<i32>)> {
+        let y_lo = (y.floor() as i32).max(self.y0);
+        let y_hi = ((y + h).ceil() as i32).min(self.y0 + self.h);
+        let x_lo = (x.floor() as i32).max(0);
+        let x_hi = ((x + w).ceil() as i32).min(self.w);
+        (x_lo < x_hi && y_lo < y_hi).then_some((x_lo..x_hi, y_lo..y_hi))
     }
 
     /// Outline of a rounded square of side `s`, `t` pixels thick, drawn inside its bounds.
@@ -90,32 +121,15 @@ impl Canvas {
         let cov = |px, py| {
             rr_cov(px, py, x, y, s, s, r) * (1.0 - rr_cov(px, py, x + i, y + i, is, is, ir))
         };
-        self.shape(x, y, s, s, None, cov, c);
+        self.shape(x, y, s, s, cov, c);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn shape(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        hole: Option<Hole>,
-        cov: impl Fn(f32, f32) -> f32,
-        c: Rgba,
-    ) {
-        let y_lo = (y.floor() as i32).max(self.y0);
-        let y_hi = ((y + h).ceil() as i32).min(self.y0 + self.h);
-        let x_lo = (x.floor() as i32).max(0);
-        let x_hi = ((x + w).ceil() as i32).min(self.w);
-        for py in y_lo..y_hi {
-            let (left, right) = match hole {
-                Some(o) if (o.y0..o.y1).contains(&py) && o.x0 < o.x1 => {
-                    (o.x0.clamp(x_lo, x_hi), o.x1.clamp(x_lo, x_hi))
-                }
-                _ => (x_hi, x_hi),
-            };
-            for px in (x_lo..left).chain(right..x_hi) {
+    fn shape(&mut self, x: f32, y: f32, w: f32, h: f32, cov: impl Fn(f32, f32) -> f32, c: Rgba) {
+        let Some((xs, ys)) = self.clip(x, y, w, h) else {
+            return;
+        };
+        for py in ys {
+            for px in xs.clone() {
                 self.cover(px, py, c, cov(px as f32 + 0.5, py as f32 + 0.5));
             }
         }
@@ -133,7 +147,7 @@ impl Canvas {
             let (ex, ey) = (cx - (x0 + s * dx), cy - (y0 + s * dy));
             edge(half - (ex * ex + ey * ey).sqrt())
         };
-        self.shape(bx, by, bw, bh, None, cov, c);
+        self.shape(bx, by, bw, bh, cov, c);
     }
 
     /// Draws a straight RGBA image with its top-left at (x, y).
@@ -166,6 +180,28 @@ pub fn solid_core(x: f32, y: f32, w: f32, h: f32, r: f32) -> Hole {
         x1: (x + w).floor() as i32,
         y1: (y + h - r).floor() as i32,
     }
+}
+
+#[inline]
+fn over(px: &mut [u8], c: Rgb, a: u8) {
+    let (sa, da) = (a as u32, px[3] as u32);
+    if sa == 255 || da == 0 {
+        px.copy_from_slice(&[c[0], c[1], c[2], a]);
+        return;
+    }
+    if da == 255 {
+        for k in 0..3 {
+            px[k] = ((c[k] as u32 * sa + px[k] as u32 * (255 - sa) + 127) / 255) as u8;
+        }
+        return;
+    }
+    // General "over": out_a = sa + da(1 - sa), colours weighted by contribution.
+    let dw = da * (255 - sa) / 255;
+    let oa = sa + dw;
+    for k in 0..3 {
+        px[k] = ((c[k] as u32 * sa + px[k] as u32 * dw + oa / 2) / oa) as u8;
+    }
+    px[3] = oa as u8;
 }
 
 #[inline]
@@ -226,7 +262,40 @@ mod tests {
         assert_eq!(c.data, vec![200, 100, 50, 64]);
         c.blend(0, 0, [200, 100, 50], 64);
         assert_eq!(&c.data[..3], &[200, 100, 50]);
-        assert!(c.data[3] > 64 && c.data[3] < 128);
+        assert_eq!(c.data[3], 111);
+    }
+
+    #[test]
+    fn a_round_rect_matches_its_coverage_pixel_by_pixel() {
+        let rects = [
+            (3.3, 2.7, 40.5, 30.2, 6.0),
+            (0.0, 0.0, 64.0, 48.0, 0.0),
+            (-5.0, -5.0, 30.0, 100.0, 9.5),
+            (10.0, 10.0, 3.0, 2.0, 5.0),
+            (70.0, 5.0, 20.0, 20.0, 4.0),
+        ];
+        for bg in [None, Some([10, 20, 30])] {
+            for (x, y, w, h, r) in rects {
+                for c in [[200, 100, 50, 255], [200, 100, 50, 90]] {
+                    let mut fast = Canvas::new(64, 48, 0, bg);
+                    let mut slow = Canvas::new(64, 48, 0, bg);
+                    for i in 0..64 {
+                        fast.blend(i, i % 48, [1, 2, 3], 77);
+                        slow.blend(i, i % 48, [1, 2, 3], 77);
+                    }
+                    let untouched = slow.data.clone();
+                    fast.round_rect(x, y, w, h, r, c);
+                    for py in 0..48 {
+                        for px in 0..64 {
+                            let cov = rr_cov(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
+                            slow.cover(px, py, c, cov);
+                        }
+                    }
+                    assert!(fast.data == slow.data, "{x} {y} {w} {h} {r} {c:?}");
+                    assert_eq!(fast.data != untouched, x < 64.0);
+                }
+            }
+        }
     }
 
     #[test]

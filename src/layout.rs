@@ -256,6 +256,26 @@ enum Item {
     },
 }
 
+struct Placed {
+    top: f32,
+    bottom: f32,
+    item: Item,
+}
+
+struct Extent {
+    top: f32,
+    bottom: f32,
+    left: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    column: f32,
+    left: f32,
+    wide: f32,
+    wide_left: f32,
+}
+
 pub struct Heading {
     pub level: u8,
     pub text: String,
@@ -343,20 +363,21 @@ pub struct Hit {
     pub link: usize,
 }
 
+#[derive(Default)]
 pub struct Layout {
     pub height: f32,
     /// y of each top-level block, parallel to `Doc::blocks`.
     pub tops: Vec<f32>,
     pub anchors: HashMap<String, f32>,
     pub hits: Vec<Hit>,
-    items: Vec<(f32, f32, Item)>,
+    items: Vec<Placed>,
     pub headings: Vec<Heading>,
     pub codes: Vec<CodeBlock>,
     pub scrollers: Vec<Scroller>,
     /// Top, bottom and left edge of each top-level block.
-    extents: Vec<(f32, f32, f32)>,
+    extents: Vec<Extent>,
     /// Change markers, drawn over `items`; replaced without a relayout.
-    marks: Vec<(f32, f32, Item)>,
+    marks: Vec<Placed>,
     /// Text column width and left edge, the breakout width, and the widest
     /// any block asked to break out to.
     pub column: f32,
@@ -480,7 +501,7 @@ fn last_line_words(buf: &Buffer) -> usize {
 
 impl<'a> Ctx<'a> {
     fn push(&mut self, top: f32, bottom: f32, item: Item) {
-        self.out.items.push((top, bottom, item));
+        self.out.items.push(Placed { top, bottom, item });
     }
 
     fn shape(
@@ -495,10 +516,12 @@ impl<'a> Ctx<'a> {
         buf.set_size(w, None);
         buf.set_wrap(Wrap::WordOrGlyph);
         buf.set_tab_width(4);
-        let family = match () {
-            _ if st.mono => Family::Monospace,
-            _ if st.heading => Family::Serif,
-            _ => Family::SansSerif,
+        let family = if st.mono {
+            Family::Monospace
+        } else if st.heading {
+            Family::Serif
+        } else {
+            Family::SansSerif
         };
         let mut features = FontFeatures::new();
         if st.tnum {
@@ -728,10 +751,12 @@ impl<'a> Ctx<'a> {
                     }),
                     mono: false,
                     heading: true,
-                    color: match () {
-                        _ if fg != self.theme.fg => fg,
-                        _ if *level >= 6 => self.theme.muted,
-                        _ => self.theme.heading,
+                    color: if fg != self.theme.fg {
+                        fg
+                    } else if *level >= 6 {
+                        self.theme.muted
+                    } else {
+                        self.theme.heading
                     },
                     track: display_tracking(scale) + if self.dark { 0.004 } else { 0.0 },
                     tnum: false,
@@ -1261,14 +1286,14 @@ impl<'a> Ctx<'a> {
 }
 
 fn alert(kind: BlockQuoteKind, theme: &Theme) -> (Rgb, &'static str) {
-    let (i, title) = match kind {
-        BlockQuoteKind::Note => (0, "Note"),
-        BlockQuoteKind::Tip => (1, "Tip"),
-        BlockQuoteKind::Important => (2, "Important"),
-        BlockQuoteKind::Warning => (3, "Warning"),
-        BlockQuoteKind::Caution => (4, "Caution"),
-    };
-    (theme.alerts[i], title)
+    let alerts = theme.alerts;
+    match kind {
+        BlockQuoteKind::Note => (alerts.note, "Note"),
+        BlockQuoteKind::Tip => (alerts.tip, "Tip"),
+        BlockQuoteKind::Important => (alerts.important, "Important"),
+        BlockQuoteKind::Warning => (alerts.warning, "Warning"),
+        BlockQuoteKind::Caution => (alerts.caution, "Caution"),
+    }
 }
 
 /// Shrinks the widest columns first until the table fits in `avail`.
@@ -1285,17 +1310,14 @@ fn fit_columns(natural: &[f32], avail: f32, min: f32) -> Vec<f32> {
     natural.iter().map(|n| n.min(lo.max(min))).collect()
 }
 
-/// Lays the document out in a column centred in `width` pixels: a fixed
-/// measure, or the whole width less margins for the change bars and rail.
-pub fn layout(
-    doc: &Doc,
-    fonts: &mut Fonts,
-    images: &mut ImageCache,
-    dir: &Path,
+fn measure<'a>(
+    fonts: &'a mut Fonts,
+    images: &'a mut ImageCache,
+    dir: &'a Path,
     theme: Theme,
     width: u32,
     base: f32,
-) -> Layout {
+) -> (Ctx<'a>, Geometry) {
     let margin = if theme.full {
         (base * 2.8).min(width as f32 * 0.08)
     } else {
@@ -1317,23 +1339,7 @@ pub fn layout(
         code_scale: CODE_XH,
         min_x: 0.0,
         depth: 0,
-        out: Layout {
-            height: 0.0,
-            tops: Vec::with_capacity(doc.blocks.len()),
-            anchors: HashMap::new(),
-            hits: Vec::new(),
-            items: Vec::new(),
-            column: 0.0,
-            left: 0.0,
-            wide: 0.0,
-            need: 0.0,
-            base: 0.0,
-            headings: Vec::new(),
-            codes: Vec::new(),
-            scrollers: Vec::new(),
-            extents: Vec::new(),
-            marks: Vec::new(),
-        },
+        out: Layout::default(),
     };
     // Sizes and the measure come from the faces themselves.
     let sample = Span {
@@ -1367,7 +1373,48 @@ pub fn layout(
     let x = ((width as f32 - col) / 2.0).max(0.0).round();
     let wide = avail.min(col * BREAKOUT);
     let wide_left = ((width as f32 - wide) / 2.0).max(0.0);
+    let geometry = Geometry {
+        column: col,
+        left: x,
+        wide,
+        wide_left,
+    };
+    (ctx, geometry)
+}
+
+pub fn geometry(fonts: &mut Fonts, theme: Theme, width: u32, base: f32) -> Geometry {
+    measure(
+        fonts,
+        &mut ImageCache::new(),
+        Path::new(""),
+        theme,
+        width,
+        base,
+    )
+    .1
+}
+
+/// Lays the document out in a column centred in `width` pixels: a fixed
+/// measure, or the whole width less margins for the change bars and rail.
+pub fn layout(
+    doc: &Doc,
+    fonts: &mut Fonts,
+    images: &mut ImageCache,
+    dir: &Path,
+    theme: Theme,
+    width: u32,
+    base: f32,
+) -> Layout {
+    let (mut ctx, geometry) = measure(fonts, images, dir, theme, width, base);
+    let Geometry {
+        column: col,
+        left: x,
+        wide,
+        wide_left,
+    } = geometry;
+    let base = ctx.base;
     (ctx.out.column, ctx.out.left, ctx.out.wide, ctx.out.base) = (col, x, wide, base);
+    ctx.out.tops.reserve(doc.blocks.len());
     let mut y = base * 1.2;
     for (i, (_, b)) in doc.blocks.iter().enumerate() {
         if i > 0 {
@@ -1378,7 +1425,11 @@ pub fn layout(
         ctx.min_x = x;
         let top = y;
         y = ctx.block(b, x, y, col, theme.fg);
-        ctx.out.extents.push((top, y, ctx.min_x));
+        ctx.out.extents.push(Extent {
+            top,
+            bottom: y,
+            left: ctx.min_x,
+        });
         ctx.wide = None;
     }
     ctx.out.height = y + base * 2.0;
@@ -1395,6 +1446,10 @@ pub fn draw_text(fonts: &mut Fonts, canvas: &mut Canvas, x: f32, y: f32, buf: &B
             continue;
         }
         for g in run.glyphs {
+            let (left, right) = (x + g.x - g.font_size, x + g.x + g.w + g.font_size);
+            if right < 0.0 || left > canvas.w as f32 {
+                continue;
+            }
             let pg = g.physical((x, y + run.line_y), 1.0);
             let c = g.color_opt.unwrap_or(def);
             fonts
@@ -1457,40 +1512,20 @@ impl Renderer for Painter<'_> {
 }
 
 impl Layout {
-    pub fn empty() -> Self {
-        Layout {
-            height: 0.0,
-            tops: Vec::new(),
-            anchors: HashMap::new(),
-            hits: Vec::new(),
-            items: Vec::new(),
-            column: 0.0,
-            left: 0.0,
-            wide: 0.0,
-            need: 0.0,
-            base: 0.0,
-            headings: Vec::new(),
-            codes: Vec::new(),
-            scrollers: Vec::new(),
-            extents: Vec::new(),
-            marks: Vec::new(),
-        }
-    }
-
     /// Whether this layout would come out the same, up to a horizontal shift,
-    /// with the geometry of `other` (a layout of any document at another width).
-    pub fn same_geometry(&self, other: &Layout) -> bool {
+    /// with the geometry of `other`.
+    pub fn same_geometry(&self, other: Geometry) -> bool {
         self.column == other.column && self.need.min(self.wide) == self.need.min(other.wide)
     }
 
     /// Rasterizes everything that intersects the canvas strip.
     pub fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
         let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
-        for (t, b, item) in self.items.iter().chain(&self.marks) {
-            if *b < top || *t > bottom {
+        for placed in self.items.iter().chain(&self.marks) {
+            if placed.bottom < top || placed.top > bottom {
                 continue;
             }
-            match item {
+            match &placed.item {
                 Item::Rect {
                     x,
                     y,
@@ -1537,20 +1572,24 @@ impl Layout {
                 r: t / 2.0,
                 color: [c[0], c[1], c[2], 255],
             };
-            (y, y + h, item)
+            Placed {
+                top: y,
+                bottom: y + h,
+                item,
+            }
         };
         for &i in &changes.changed {
-            if let Some(&(top, bottom, left)) = self.extents.get(i) {
+            if let Some(e) = self.extents.get(i) {
                 self.marks
-                    .push(mark(gutter(left), top, bottom - top, color));
+                    .push(mark(gutter(e.left), e.top, e.bottom - e.top, color));
             }
         }
         for &i in &changes.deleted {
             let prev = i.checked_sub(1).and_then(|p| self.extents.get(p));
             let (y, left) = match (prev, self.extents.get(i)) {
-                (Some(p), Some(n)) => ((p.1 + n.0) / 2.0, p.2.min(n.2)),
-                (Some(p), None) => (p.1 + base * 0.5, p.2),
-                (None, Some(n)) => (n.0 - base * 0.5, n.2),
+                (Some(p), Some(n)) => ((p.bottom + n.top) / 2.0, p.left.min(n.left)),
+                (Some(p), None) => (p.bottom + base * 0.5, p.left),
+                (None, Some(n)) => (n.top - base * 0.5, n.left),
                 (None, None) => (base, self.left),
             };
             let h = base * 0.5;
@@ -1563,18 +1602,18 @@ impl Layout {
     pub fn text_rows(&self, blocks: Option<&[usize]>) -> Vec<TextRow> {
         let ranges: Option<Vec<(f32, f32)>> = blocks.map(|bs| {
             bs.iter()
-                .filter_map(|&b| self.extents.get(b).map(|e| (e.0, e.1)))
+                .filter_map(|&b| self.extents.get(b).map(|e| (e.top, e.bottom)))
                 .collect()
         });
         let mut rows = Vec::new();
-        for (top, bottom, item) in &self.items {
-            let Item::Text { x, y, buf, .. } = item else {
+        for placed in &self.items {
+            let Item::Text { x, y, buf, .. } = &placed.item else {
                 continue;
             };
             if let Some(rs) = &ranges
                 && !rs
                     .iter()
-                    .any(|(t, b)| *top >= t - 0.5 && *bottom <= b + 0.5)
+                    .any(|(t, b)| placed.top >= t - 0.5 && placed.bottom <= b + 0.5)
             {
                 continue;
             }
@@ -1625,7 +1664,7 @@ impl Layout {
 
     /// Top of top-level block `i`.
     pub fn block_top(&self, i: usize) -> Option<f32> {
-        self.extents.get(i).map(|e| e.0)
+        self.extents.get(i).map(|e| e.top)
     }
 
     pub fn code_at(&self, x: f32, y: f32) -> Option<&CodeBlock> {
@@ -1645,21 +1684,21 @@ impl Layout {
             })
     }
 
-    /// Draws scroller `i`'s whole text into `canvas`, whose coordinates start
-    /// at the scroller's top-left corner.
-    pub fn draw_scroller(&self, i: usize, fonts: &mut Fonts, canvas: &mut Canvas) {
+    /// Draws scroller `i`'s text into `canvas`, whose coordinates start
+    /// `left` pixels right of the scroller's top-left corner.
+    pub fn draw_scroller(&self, i: usize, fonts: &mut Fonts, canvas: &mut Canvas, left: u32) {
         let s = &self.scrollers[i];
-        draw_text(fonts, canvas, 0.0, 0.0, &s.buf, s.color);
+        draw_text(fonts, canvas, -(left as f32), 0.0, &s.buf, s.color);
     }
 
     /// Draws every scroller at offset 0, cut at its window (for `--png`).
     pub fn draw_scrollers(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
         for (i, s) in self.scrollers.iter().enumerate() {
-            let mut c = Canvas::new(s.content_w as u32, s.h as u32, 0, None);
-            self.draw_scroller(i, fonts, &mut c);
+            let mut c = Canvas::new(s.w.min(s.content_w) as u32, s.h as u32, 0, None);
+            self.draw_scroller(i, fonts, &mut c, 0);
             let (ox, oy) = (s.x as i32, s.y as i32);
             for y in 0..c.h {
-                for x in 0..(s.w as i32).min(c.w) {
+                for x in 0..c.w {
                     let p = &c.data[((y * c.w + x) * 4) as usize..][..4];
                     canvas.blend(ox + x, oy + y, [p[0], p[1], p[2]], p[3]);
                 }
@@ -1679,6 +1718,11 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn geom(fonts: &mut Fonts, width: u32) -> Geometry {
+        let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
+        geometry(fonts, theme, width, 20.0)
+    }
 
     fn at(src: &str, fonts: &mut Fonts, width: u32) -> Layout {
         let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
@@ -1713,7 +1757,7 @@ mod tests {
             let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
             let doc = crate::doc::parse(src);
             let l = layout(&doc, &mut fonts, &mut images, &dir, theme, 1200, base);
-            let imgs = l.items.iter().filter_map(|(_, _, i)| match i {
+            let imgs = l.items.iter().filter_map(|p| match &p.item {
                 Item::Image { img, .. } => Some(img.dimensions()),
                 _ => None,
             });
@@ -1740,7 +1784,7 @@ mod tests {
             let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
             let doc = crate::doc::parse("![a](wide.png)");
             let l = layout(&doc, &mut fonts, &mut images, &dir, theme, width, 20.0);
-            let img = l.items.iter().find_map(|(_, _, i)| match i {
+            let img = l.items.iter().find_map(|p| match &p.item {
                 Item::Image { img, .. } => Some(img.clone()),
                 _ => None,
             });
@@ -1809,15 +1853,16 @@ mod tests {
     fn resize_keeps_geometry_unless_breakout_is_used() {
         let mut fonts = Fonts::load(None, None, None);
         let prose = at("# Title\n\nSome text.", &mut fonts, 1500);
-        let wider = at("", &mut fonts, 1730);
-        assert!(prose.same_geometry(&wider));
+        let wider = geom(&mut fonts, 1730);
+        assert!(prose.same_geometry(wider));
         assert_eq!(wider.left - prose.left, 115.0);
         let code = format!("```\n{}\n```", "x".repeat(400));
         // A block that breaks out as far as the pane allows reflows when it widens.
         let narrow = at(&code, &mut fonts, 900);
-        assert!(!narrow.same_geometry(&at("", &mut fonts, 1100)));
-        assert!(at("# Title", &mut fonts, 900).same_geometry(&at("", &mut fonts, 1100)));
-        assert!(!prose.same_geometry(&at("", &mut fonts, 500)));
+        assert!(!narrow.same_geometry(geom(&mut fonts, 1100)));
+        let wider = geom(&mut fonts, 1100);
+        assert!(at("# Title", &mut fonts, 900).same_geometry(wider));
+        assert!(!prose.same_geometry(geom(&mut fonts, 500)));
     }
 
     #[test]
@@ -1846,6 +1891,6 @@ mod tests {
         };
         let (narrow, wide) = (at(900), at(1600));
         assert!(wide.column - narrow.column > 600.0);
-        assert!(!narrow.same_geometry(&wide));
+        assert!(!narrow.same_geometry(geometry(&mut fonts, theme, 1600, 20.0)));
     }
 }

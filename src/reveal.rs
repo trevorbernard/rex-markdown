@@ -24,13 +24,18 @@ struct Row {
 pub struct Reveal {
     rows: Vec<Row>,
     total: f32,
-    start: Instant,
+    start: Option<Instant>,
     dur: Duration,
 }
 
 /// A horizontal band of the page, `[top, bottom)` in page pixels, shown left
-/// of `cut` (`f32::INFINITY`: all of it).
-pub type Segment = (u32, u32, f32);
+/// of `cut` (None: all of it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    pub top: u32,
+    pub bottom: u32,
+    pub cut: Option<f32>,
+}
 
 /// Where typing starts in `new`, or None if the row is unchanged: rows at
 /// the same place in the old layout keep their common prefix.
@@ -95,18 +100,27 @@ impl Reveal {
         Some(Reveal {
             rows: merged,
             total,
-            start: Instant::now(),
+            start: None,
             dur: Duration::from_secs_f32(secs),
         })
     }
 
+    pub fn begin(&mut self, now: Instant) {
+        self.start.get_or_insert(now);
+    }
+
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.start
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start))
+    }
+
     pub fn done(&self, now: Instant) -> bool {
-        now.duration_since(self.start) >= self.dur
+        self.elapsed(now) >= self.dur
     }
 
     /// The bands covering page rows `[top, bottom)` at time `now`.
     pub fn segments(&self, top: u32, bottom: u32, now: Instant) -> Vec<Segment> {
-        let t = now.duration_since(self.start).as_secs_f32() / self.dur.as_secs_f32();
+        let t = self.elapsed(now).as_secs_f32() / self.dur.as_secs_f32();
         self.segments_at(self.total * t.min(1.0), top, bottom)
     }
 
@@ -114,18 +128,16 @@ impl Reveal {
     fn segments_at(&self, revealed: f32, top: u32, bottom: u32) -> Vec<Segment> {
         let mut out: Vec<Segment> = Vec::new();
         let mut push = |s: Segment| match out.last_mut() {
-            Some(l) if l.2 == f32::INFINITY && s.2 == f32::INFINITY && l.1 == s.0 => l.1 = s.1,
-            _ if s.1 > s.0 => out.push(s),
+            Some(l) if l.cut.is_none() && s.cut.is_none() && l.bottom == s.top => {
+                l.bottom = s.bottom
+            }
+            _ if s.bottom > s.top => out.push(s),
             _ => {}
         };
         let (mut y, mut left) = (top, revealed);
         for r in &self.rows {
             let w = r.right - r.from;
-            let cut = if left >= w {
-                f32::INFINITY
-            } else {
-                r.from + left.max(0.0)
-            };
+            let cut = (left < w).then(|| r.from + left.max(0.0));
             left -= w;
             let (a, b) = (
                 r.top.round().max(0.0) as u32,
@@ -135,14 +147,26 @@ impl Reveal {
                 continue;
             }
             if a > y {
-                push((y, a, f32::INFINITY));
+                push(Segment {
+                    top: y,
+                    bottom: a,
+                    cut: None,
+                });
             }
             let e = b.min(bottom);
-            push((a.max(y), e, cut));
+            push(Segment {
+                top: a.max(y),
+                bottom: e,
+                cut,
+            });
             y = y.max(e);
         }
         if y < bottom {
-            push((y, bottom, f32::INFINITY));
+            push(Segment {
+                top: y,
+                bottom,
+                cut: None,
+            });
         }
         out
     }
@@ -163,6 +187,36 @@ mod tests {
                 .map(|i| (i, left + 10.0 * i as f32))
                 .collect(),
         }
+    }
+
+    fn all(top: u32, bottom: u32) -> Segment {
+        Segment {
+            top,
+            bottom,
+            cut: None,
+        }
+    }
+
+    fn to(top: u32, bottom: u32, cut: f32) -> Segment {
+        Segment {
+            top,
+            bottom,
+            cut: Some(cut),
+        }
+    }
+
+    #[test]
+    fn the_clock_starts_with_the_first_frame() {
+        let mut r = Reveal::new(&[], &[row(0.0, 0.0, "new text")], 10.0).unwrap();
+        let late = Instant::now() + Duration::from_secs(5);
+        assert!(!r.done(late));
+        assert_eq!(r.segments(0, 20, late), [to(0, 20, 0.0)]);
+        r.begin(late);
+        assert_eq!(r.segments(0, 20, late), [to(0, 20, 0.0)]);
+        assert_eq!(r.segments(0, 20, late + r.dur / 2), [to(0, 20, 40.0)]);
+        r.begin(late + r.dur);
+        assert_eq!(r.segments(0, 20, late + r.dur), [all(0, 20)]);
+        assert!(r.done(late + r.dur));
     }
 
     #[test]
@@ -186,19 +240,18 @@ mod tests {
         let old = [row(20.0, 0.0, "hello world")];
         let new = [row(20.0, 0.0, "hello there"), row(40.0, 0.0, "new")];
         let r = Reveal::new(&old, &new, 10.0).unwrap();
-        let inf = f32::INFINITY;
         assert_eq!(
             r.segments_at(0.0, 0, 100),
-            vec![(0, 20, inf), (20, 40, 60.0), (40, 60, 0.0), (60, 100, inf)]
+            [all(0, 20), to(20, 40, 60.0), to(40, 60, 0.0), all(60, 100)]
         );
         assert_eq!(
             r.segments_at(70.0, 0, 100),
-            vec![(0, 40, inf), (40, 60, 20.0), (60, 100, inf)]
+            [all(0, 40), to(40, 60, 20.0), all(60, 100)]
         );
-        assert_eq!(r.segments_at(80.0, 0, 100), vec![(0, 100, inf)]);
+        assert_eq!(r.segments_at(80.0, 0, 100), [all(0, 100)]);
         assert_eq!(
             r.segments_at(0.0, 30, 50),
-            vec![(30, 40, 60.0), (40, 50, 0.0)]
+            [to(30, 40, 60.0), to(40, 50, 0.0)]
         );
     }
 }

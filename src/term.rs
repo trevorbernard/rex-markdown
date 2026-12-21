@@ -1,3 +1,4 @@
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::ffi::{CStr, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -5,6 +6,7 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -13,6 +15,21 @@ use rustix::termios::{self, OptionalActions, Termios};
 use crate::canvas::Rgb;
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J";
+const LEAVE: &[u8] = b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l";
+
+pub fn keep_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let trace = Backtrace::capture();
+        let report = match trace.status() {
+            BacktraceStatus::Captured => format!("{info}\n{trace}"),
+            _ => info.to_string(),
+        };
+        *PANIC.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+    }));
+}
 
 /// A SIGHUP or SIGTERM has arrived since `Tty::wake_on_signals`.
 pub fn terminated() -> bool {
@@ -22,6 +39,7 @@ pub fn terminated() -> bool {
 pub struct Tty {
     pub file: File,
     saved: Option<Termios>,
+    entered: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,16 +81,46 @@ impl Tty {
         Ok(Tty {
             file,
             saved: Some(saved),
+            entered: false,
         })
     }
 
+    pub fn enter(&mut self) -> io::Result<()> {
+        self.entered = true;
+        self.file.write_all(ENTER)?;
+        self.file.flush()
+    }
+
     #[cfg(test)]
-    pub fn null() -> Self {
-        let file = OpenOptions::new().read(true).write(true).open("/dev/null");
+    pub fn fake() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("rex-markdown-tty-{}-{n}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("temp file opens");
+        std::fs::remove_file(&path).expect("temp file unlinks");
         Tty {
-            file: file.expect("/dev/null opens"),
+            file,
             saved: None,
+            entered: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        use std::io::Seek;
+        let mut out = Vec::new();
+        self.file.rewind().unwrap();
+        self.file.read_to_end(&mut out).unwrap();
+        self.file.set_len(0).unwrap();
+        self.file.rewind().unwrap();
+        out
     }
 
     /// Cell size comes from the pixel fields of TIOCGWINSZ, else `fallback`
@@ -138,34 +186,30 @@ impl Tty {
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {
-        self.wait_with(timeout, &[]).0
+        self.wait_with(timeout, []).0
     }
 
     /// Waits for input on the tty or on any of `others`; reports which are
     /// readable (the tty, then each of `others`).
-    pub fn wait_with(
+    pub fn wait_with<const N: usize>(
         &self,
         timeout: Duration,
-        others: &[Option<BorrowedFd<'_>>],
-    ) -> (bool, Vec<bool>) {
+        others: [Option<BorrowedFd<'_>>; N],
+    ) -> (bool, [bool; N]) {
         let ts = Timespec {
             tv_sec: timeout.as_secs() as _,
             tv_nsec: timeout.subsec_nanos() as _,
         };
         let mut fds = vec![PollFd::new(&self.file, PollFlags::IN)];
-        let mut slots = Vec::with_capacity(others.len());
-        for fd in others {
-            slots.push(fd.as_ref().map(|fd| {
+        let slots = others.each_ref().map(|fd| {
+            fd.as_ref().map(|fd| {
                 fds.push(PollFd::new(fd, PollFlags::IN));
                 fds.len() - 1
-            }));
-        }
+            })
+        });
         let ok = matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0);
         let ready = |i: usize| ok && fds[i].revents().contains(PollFlags::IN);
-        (
-            ready(0),
-            slots.iter().map(|s| s.is_some_and(ready)).collect(),
-        )
+        (ready(0), slots.map(|s| s.is_some_and(ready)))
     }
 
     pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -199,8 +243,16 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
+        if self.entered {
+            let _ = self.file.write_all(LEAVE);
+            let _ = self.file.flush();
+        }
         if let Some(saved) = &self.saved {
             let _ = termios::tcsetattr(&self.file, OptionalActions::Flush, saved);
+        }
+        let report = PANIC.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(report) = report {
+            eprintln!("{report}");
         }
     }
 }
@@ -260,7 +312,7 @@ fn parse_rgb(s: &str) -> Option<Rgb> {
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Key {
+pub enum Event {
     Char(char),
     Ctrl(char),
     Up,
@@ -286,7 +338,8 @@ pub enum Key {
     /// The terminal no longer has kitty image `id` (an error reply to a placement).
     ImageGone(u32),
     /// A late answer to a colour query: OSC 10 (foreground) or 11 (background).
-    Color(u8, Rgb),
+    Foreground(Rgb),
+    Background(Rgb),
 }
 
 /// Puts `text` on the clipboard of the machine showing the terminal (OSC 52).
@@ -297,7 +350,7 @@ pub fn copy(out: &mut Vec<u8>, text: &str) {
 }
 
 /// Decodes complete key sequences from `buf`, leaving any partial one in place.
-pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
+pub fn parse_events(buf: &mut Vec<u8>) -> Vec<Event> {
     let mut keys = Vec::new();
     let mut i = 0;
     while i < buf.len() {
@@ -305,12 +358,12 @@ pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
         let (key, used) = match rest[0] {
             0x1b => match parse_escape(rest) {
                 Some(r) => r,
-                None if rest.len() == 1 => (Some(Key::Esc), 1),
+                None if rest.len() == 1 => (Some(Event::Esc), 1),
                 None => break,
             },
-            0x7f | 0x08 => (Some(Key::Backspace), 1),
-            b'\r' | b'\n' => (Some(Key::Char('\n')), 1),
-            c @ 1..=26 => (Some(Key::Ctrl((c - 1 + b'a') as char)), 1),
+            0x7f | 0x08 => (Some(Event::Backspace), 1),
+            b'\r' | b'\n' => (Some(Event::Char('\n')), 1),
+            c @ 1..=26 => (Some(Event::Ctrl((c - 1 + b'a') as char)), 1),
             _ => {
                 let len = utf8_len(rest[0]);
                 if rest.len() < len {
@@ -319,7 +372,7 @@ pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
                 let ch = std::str::from_utf8(&rest[..len])
                     .ok()
                     .and_then(|s| s.chars().next());
-                (ch.map(Key::Char), len)
+                (ch.map(Event::Char), len)
             }
         };
         keys.extend(key);
@@ -330,26 +383,26 @@ pub fn parse_keys(buf: &mut Vec<u8>) -> Vec<Key> {
 }
 
 /// `ESC _G i=ID[,...];ENOENT... ESC \\`: a kitty error about a missing image.
-fn graphics_error(s: &[u8]) -> Option<Key> {
+fn graphics_error(s: &[u8]) -> Option<Event> {
     let body = std::str::from_utf8(s.strip_prefix(b"\x1b_G")?).ok()?;
     let (keys, msg) = body.split_once(';')?;
     if !msg.starts_with("ENOENT") {
         return None;
     }
     let id = keys.split(',').find_map(|kv| kv.strip_prefix("i="))?;
-    id.parse().ok().map(Key::ImageGone)
+    id.parse().ok().map(Event::ImageGone)
 }
 
 /// `ESC ] 10;rgb:… ST` or `ESC ] 11;rgb:… ST`.
-fn color_reply(s: &[u8]) -> Option<Key> {
+fn color_reply(s: &[u8]) -> Option<Event> {
     let body = std::str::from_utf8(s.strip_prefix(b"\x1b]")?).ok()?;
     let (code, rest) = body.split_once(';')?;
-    let code = match code {
-        "10" => 10,
-        "11" => 11,
-        _ => return None,
-    };
-    parse_rgb(rest).map(|c| Key::Color(code, c))
+    let color = parse_rgb(rest)?;
+    match code {
+        "10" => Some(Event::Foreground(color)),
+        "11" => Some(Event::Background(color)),
+        _ => None,
+    }
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -362,15 +415,15 @@ fn utf8_len(b: u8) -> usize {
 }
 
 /// Returns None when the sequence is incomplete.
-fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
+fn parse_escape(s: &[u8]) -> Option<(Option<Event>, usize)> {
     match s.get(1)? {
         b'[' => {}
         b'O' => {
             let k = match s.get(2)? {
-                b'A' => Key::Up,
-                b'B' => Key::Down,
-                b'H' => Key::Home,
-                b'F' => Key::End,
+                b'A' => Event::Up,
+                b'B' => Event::Down,
+                b'H' => Event::Home,
+                b'F' => Event::End,
                 _ => return Some((None, 3)),
             };
             return Some((Some(k), 3));
@@ -379,37 +432,40 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Key>, usize)> {
             // String sequences (stray replies): skip through ST or BEL.
             let end = s.windows(2).position(|w| w == b"\x1b\\").map(|p| p + 2);
             let bel = s.iter().position(|b| *b == 7).map(|p| p + 1);
-            let used = end.or(bel)?;
+            let used = match (end, bel) {
+                (Some(end), Some(bel)) => end.min(bel),
+                (end, bel) => end.or(bel)?,
+            };
             let s = &s[..used];
             return Some((graphics_error(s).or_else(|| color_reply(s)), used));
         }
-        _ => return Some((Some(Key::Esc), 1)),
+        _ => return Some((Some(Event::Esc), 1)),
     }
     let end = s[2..].iter().position(|b| (0x40..=0x7e).contains(b))? + 2;
     let params = std::str::from_utf8(&s[2..end]).unwrap_or("");
     let fin = s[end];
     let key = match (fin, params) {
-        (b'A', _) => Some(Key::Up),
-        (b'B', _) => Some(Key::Down),
-        (b'C', _) => Some(Key::Right),
-        (b'D', _) => Some(Key::Left),
-        (b'H', _) => Some(Key::Home),
-        (b'F', _) => Some(Key::End),
-        (b'I', "") => Some(Key::FocusIn),
-        (b'O', "") => Some(Key::FocusOut),
-        (b'~', "5") => Some(Key::PageUp),
-        (b'~', "6") => Some(Key::PageDown),
-        (b'~', "1" | "7") => Some(Key::Home),
-        (b'~', "4" | "8") => Some(Key::End),
+        (b'A', _) => Some(Event::Up),
+        (b'B', _) => Some(Event::Down),
+        (b'C', _) => Some(Event::Right),
+        (b'D', _) => Some(Event::Left),
+        (b'H', _) => Some(Event::Home),
+        (b'F', _) => Some(Event::End),
+        (b'I', "") => Some(Event::FocusIn),
+        (b'O', "") => Some(Event::FocusOut),
+        (b'~', "5") => Some(Event::PageUp),
+        (b'~', "6") => Some(Event::PageDown),
+        (b'~', "1" | "7") => Some(Event::Home),
+        (b'~', "4" | "8") => Some(Event::End),
         (b'M', p) if p.starts_with('<') => {
             let n: Vec<u16> = p[1..].split(';').filter_map(|x| x.parse().ok()).collect();
             match n.as_slice() {
-                [64, ..] => Some(Key::WheelUp),
-                [65, ..] => Some(Key::WheelDown),
-                [66 | 68 | 70, x, y] => Some(Key::WheelLeft(*x, *y)),
-                [67 | 69 | 71, x, y] => Some(Key::WheelRight(*x, *y)),
-                [0, x, y] => Some(Key::Click(*x, *y)),
-                [35, x, y] => Some(Key::Move(*x, *y)),
+                [64, ..] => Some(Event::WheelUp),
+                [65, ..] => Some(Event::WheelDown),
+                [66 | 68 | 70, x, y] => Some(Event::WheelLeft(*x, *y)),
+                [67 | 69 | 71, x, y] => Some(Event::WheelRight(*x, *y)),
+                [0, x, y] => Some(Event::Click(*x, *y)),
+                [35, x, y] => Some(Event::Move(*x, *y)),
                 _ => None,
             }
         }
@@ -425,31 +481,72 @@ mod tests {
     #[test]
     fn keys() {
         let mut b = b"j\x1b[B\x1b[<65;3;4M\x1b[<0;10;2M\x1b[<35;4;5M\x1b[<67;7;8M\x1b[<68;1;2M\x1b[D\x1b[6~\x1b[I\x1b[".to_vec();
-        let k = parse_keys(&mut b);
+        let k = parse_events(&mut b);
         assert_eq!(
             k,
             vec![
-                Key::Char('j'),
-                Key::Down,
-                Key::WheelDown,
-                Key::Click(10, 2),
-                Key::Move(4, 5),
-                Key::WheelRight(7, 8),
-                Key::WheelLeft(1, 2),
-                Key::Left,
-                Key::PageDown,
-                Key::FocusIn
+                Event::Char('j'),
+                Event::Down,
+                Event::WheelDown,
+                Event::Click(10, 2),
+                Event::Move(4, 5),
+                Event::WheelRight(7, 8),
+                Event::WheelLeft(1, 2),
+                Event::Left,
+                Event::PageDown,
+                Event::FocusIn
             ]
         );
         assert_eq!(b, b"\x1b[");
 
         let mut b = b"\x1b_Gi=5;OK\x1b\\\x1b_Gi=99,p=1;ENOENT: image not found\x1b\\".to_vec();
-        assert_eq!(parse_keys(&mut b), vec![Key::ImageGone(99)]);
+        assert_eq!(parse_events(&mut b), vec![Event::ImageGone(99)]);
         let mut b = b"\x1b]11;rgb:2424/2727/3a3a\x1b\\\x1b]10;rgb:ff/ff/ff\x07".to_vec();
         assert_eq!(
-            parse_keys(&mut b),
-            vec![Key::Color(11, [0x24, 0x27, 0x3a]), Key::Color(10, [255; 3])]
+            parse_events(&mut b),
+            vec![
+                Event::Background([0x24, 0x27, 0x3a]),
+                Event::Foreground([255; 3])
+            ]
         );
+    }
+
+    #[test]
+    fn a_reply_ends_at_its_own_terminator() {
+        let mut b = b"\x1b]10;rgb:ff/ff/ff\x07j\x1b]11;rgb:00/00/00\x1b\\".to_vec();
+        assert_eq!(
+            parse_events(&mut b),
+            vec![
+                Event::Foreground([255; 3]),
+                Event::Char('j'),
+                Event::Background([0; 3])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tty_dropped_by_a_panic_leaves_the_modes_it_entered() {
+        use std::io::Seek;
+        let written = |mut file: File| {
+            let mut out = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut out).unwrap();
+            out
+        };
+        let idle = Tty::fake();
+        let file = idle.file.try_clone().unwrap();
+        drop(idle);
+        assert_eq!(written(file), b"");
+
+        let mut tty = Tty::fake();
+        let file = tty.file.try_clone().unwrap();
+        tty.enter().unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _tty = tty;
+            panic!("mid-frame");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(written(file), [ENTER, LEAVE].concat());
     }
 
     #[test]

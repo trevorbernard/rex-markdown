@@ -71,59 +71,83 @@ pub fn color(s: &Syntax, i: usize) -> Option<Rgb> {
     })
 }
 
-const LANGS: [&str; 11] = [
-    "rust",
-    "bash",
-    "python",
-    "json",
-    "toml",
-    "nix",
-    "javascript",
-    "typescript",
-    "tsx",
-    "yaml",
-    "lua",
-];
-
-/// The grammar for a fence tag, as an index into `LANGS`.
-fn language(tag: &str) -> Option<usize> {
-    Some(match tag {
-        "rust" | "rs" => 0,
-        "bash" | "sh" | "shell" | "zsh" => 1,
-        "python" | "py" | "python3" => 2,
-        "json" | "jsonc" => 3,
-        "toml" => 4,
-        "nix" => 5,
-        "javascript" | "js" | "jsx" | "mjs" | "cjs" => 6,
-        "typescript" | "ts" | "mts" | "cts" => 7,
-        "tsx" => 8,
-        "yaml" | "yml" => 9,
-        "lua" => 10,
-        _ => return None,
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Rust,
+    Bash,
+    Python,
+    Json,
+    Toml,
+    Nix,
+    JavaScript,
+    TypeScript,
+    Tsx,
+    Yaml,
+    Lua,
 }
 
-static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; LANGS.len()] =
-    [const { OnceLock::new() }; LANGS.len()];
+impl Lang {
+    const ALL: [Lang; 11] = [
+        Lang::Rust,
+        Lang::Bash,
+        Lang::Python,
+        Lang::Json,
+        Lang::Toml,
+        Lang::Nix,
+        Lang::JavaScript,
+        Lang::TypeScript,
+        Lang::Tsx,
+        Lang::Yaml,
+        Lang::Lua,
+    ];
+
+    fn from_tag(tag: &str) -> Option<Lang> {
+        Some(match tag {
+            "rust" | "rs" => Lang::Rust,
+            "bash" | "sh" | "shell" | "zsh" => Lang::Bash,
+            "python" | "py" | "python3" => Lang::Python,
+            "json" | "jsonc" => Lang::Json,
+            "toml" => Lang::Toml,
+            "nix" => Lang::Nix,
+            "javascript" | "js" | "jsx" | "mjs" | "cjs" => Lang::JavaScript,
+            "typescript" | "ts" | "mts" | "cts" => Lang::TypeScript,
+            "tsx" => Lang::Tsx,
+            "yaml" | "yml" => Lang::Yaml,
+            "lua" => Lang::Lua,
+            _ => return None,
+        })
+    }
+
+    fn cell(self) -> &'static OnceLock<Option<HighlightConfiguration>> {
+        &CONFIGS[self as usize]
+    }
+}
+
+static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; Lang::ALL.len()] =
+    [const { OnceLock::new() }; Lang::ALL.len()];
 
 /// Language `l`'s highlighter: built now if `build`, else only if ready.
-fn config(l: usize, build: bool) -> Option<&'static HighlightConfiguration> {
-    let cell = &CONFIGS[l];
+fn config(l: Lang, build: bool) -> Option<&'static HighlightConfiguration> {
     if build {
-        cell.get_or_init(|| configure(LANGS[l])).as_ref()
+        l.cell().get_or_init(|| configure(l)).as_ref()
     } else {
-        cell.get()?.as_ref()
+        l.cell().get()?.as_ref()
     }
 }
 
 /// Languages `doc`'s code uses whose highlighters aren't built yet.
-pub fn missing(doc: &Doc) -> Vec<usize> {
-    fn walk<'a>(blocks: impl IntoIterator<Item = &'a Block>, out: &mut Vec<usize>) {
+pub fn missing(doc: &Doc) -> Vec<Lang> {
+    let mut langs = languages(doc);
+    langs.retain(|l| l.cell().get().is_none());
+    langs
+}
+
+fn languages(doc: &Doc) -> Vec<Lang> {
+    fn walk<'a>(blocks: impl IntoIterator<Item = &'a Block>, out: &mut Vec<Lang>) {
         for b in blocks {
             match b {
                 Block::Code(Some(tag), _) => {
-                    if let Some(l) = language(tag)
-                        && CONFIGS[l].get().is_none()
+                    if let Some(l) = Lang::from_tag(tag)
                         && !out.contains(&l)
                     {
                         out.push(l);
@@ -146,7 +170,7 @@ pub fn missing(doc: &Doc) -> Vec<usize> {
 
 /// Builds `langs`' highlighters on background threads. The returned socket
 /// becomes readable once they are ready.
-pub fn warm(langs: Vec<usize>) -> Option<UnixStream> {
+pub fn warm(langs: Vec<Lang>) -> Option<UnixStream> {
     if langs.is_empty() {
         return None;
     }
@@ -175,61 +199,73 @@ pub fn wait(ready: &UnixStream, limit: std::time::Duration) -> bool {
 }
 
 /// Builds `langs`' highlighters now, for rendering without an event loop.
-pub fn build(langs: &[usize]) {
+pub fn build(langs: &[Lang]) {
     for &l in langs {
         config(l, true);
     }
 }
 
-fn configure(lang: &str) -> Option<HighlightConfiguration> {
+fn configure(lang: Lang) -> Option<HighlightConfiguration> {
     use tree_sitter_javascript as js;
     use tree_sitter_typescript as ts;
     // TypeScript's query only adds to JavaScript's; its own patterns go first
     // so they win. JavaScript's grammar parses JSX too.
     let javascript = || format!("{}\n{}", js::HIGHLIGHT_QUERY, js::JSX_HIGHLIGHT_QUERY);
     let typescript = || format!("{}\n{}", ts::HIGHLIGHTS_QUERY, js::HIGHLIGHT_QUERY);
-    let (language, query): (tree_sitter::Language, std::borrow::Cow<str>) = match lang {
-        "rust" => (
+    let (name, language, query): (&str, tree_sitter::Language, std::borrow::Cow<str>) = match lang {
+        Lang::Rust => (
+            "rust",
             tree_sitter_rust::LANGUAGE.into(),
             tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
         ),
-        "bash" => (
+        Lang::Bash => (
+            "bash",
             tree_sitter_bash::LANGUAGE.into(),
             tree_sitter_bash::HIGHLIGHT_QUERY.into(),
         ),
-        "python" => (
+        Lang::Python => (
+            "python",
             tree_sitter_python::LANGUAGE.into(),
             tree_sitter_python::HIGHLIGHTS_QUERY.into(),
         ),
-        "json" => (
+        Lang::Json => (
+            "json",
             tree_sitter_json::LANGUAGE.into(),
             tree_sitter_json::HIGHLIGHTS_QUERY.into(),
         ),
-        "toml" => (
+        Lang::Toml => (
+            "toml",
             tree_sitter_toml_ng::LANGUAGE.into(),
             tree_sitter_toml_ng::HIGHLIGHTS_QUERY.into(),
         ),
-        "nix" => (
+        Lang::Nix => (
+            "nix",
             tree_sitter_nix::LANGUAGE.into(),
             tree_sitter_nix::HIGHLIGHTS_QUERY.into(),
         ),
-        "javascript" => (js::LANGUAGE.into(), javascript().into()),
-        "typescript" => (ts::LANGUAGE_TYPESCRIPT.into(), typescript().into()),
-        "tsx" => (
+        Lang::JavaScript => ("javascript", js::LANGUAGE.into(), javascript().into()),
+        Lang::TypeScript => (
+            "typescript",
+            ts::LANGUAGE_TYPESCRIPT.into(),
+            typescript().into(),
+        ),
+        Lang::Tsx => (
+            "tsx",
             ts::LANGUAGE_TSX.into(),
             format!("{}\n{}", typescript(), js::JSX_HIGHLIGHT_QUERY).into(),
         ),
-        "yaml" => (
+        Lang::Yaml => (
+            "yaml",
             tree_sitter_yaml::LANGUAGE.into(),
             tree_sitter_yaml::HIGHLIGHTS_QUERY.into(),
         ),
-        "lua" => (
+        Lang::Lua => (
+            "lua",
             tree_sitter_lua::LANGUAGE.into(),
             tree_sitter_lua::HIGHLIGHTS_QUERY.into(),
         ),
-        _ => return None,
     };
-    let mut config = HighlightConfiguration::new(language, lang, &query, "", "").ok()?;
+    let mut config = HighlightConfiguration::new(language, name, &query, "", "").ok()?;
     config.configure(&NAMES);
     Some(config)
 }
@@ -253,7 +289,7 @@ const CACHE_MAX: usize = 512;
 /// Highlights `code` from a block tagged `tag`; None for unknown languages,
 /// ones not built yet, or code the grammar can't take.
 pub fn highlight(tag: &str, code: &str) -> Option<Ranges> {
-    let lang = language(tag)?;
+    let lang = Lang::from_tag(tag)?;
     let mut hasher = DefaultHasher::new();
     (lang, code).hash(&mut hasher);
     let key = hasher.finish();
@@ -294,7 +330,7 @@ mod tests {
     use super::*;
 
     fn names(tag: &str, code: &str) -> Vec<(String, &'static str)> {
-        build(&(0..LANGS.len()).collect::<Vec<_>>());
+        build(&Lang::ALL);
         highlight(tag, code)
             .unwrap()
             .into_iter()
@@ -328,12 +364,10 @@ mod tests {
     fn warms_in_the_background() {
         use std::io::Read;
         let doc = crate::doc::parse("> ```toml\n> a = 1\n> ```\n\n- ```nix\n  x\n  ```\n");
-        let langs = missing(&doc);
-        assert!(langs.iter().all(|l| [4, 5].contains(l)), "{langs:?}");
-        if let Some(mut ready) = warm(langs) {
-            let mut b = [0];
-            ready.read_exact(&mut b).unwrap();
-        }
+        let langs = languages(&doc);
+        assert_eq!(langs, [Lang::Toml, Lang::Nix]);
+        let mut ready = warm(langs).unwrap();
+        ready.read_exact(&mut [0]).unwrap();
         assert!(missing(&doc).is_empty());
         assert!(highlight("toml", "a = 1").is_some());
     }

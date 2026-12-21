@@ -79,6 +79,8 @@ pub fn free(out: &mut Vec<u8>, id: u32) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     #[test]
@@ -92,5 +94,18 @@ mod tests {
         assert!(s.starts_with("\x1b_Ga=t,q=2,f=32,o=z,i=7,s=100,v=100,m=1;"));
         assert!(s.contains("\x1b_Gm=0;"));
         assert!(s.split("\x1b\\").all(|p| p.len() <= CHUNK + 64));
+        let chunks: Vec<(&str, &str)> = s
+            .split_terminator("\x1b\\")
+            .map(|chunk| chunk.split_once(';').unwrap())
+            .collect();
+        let (last, rest) = chunks.split_last().unwrap();
+        assert!(rest.iter().all(|(keys, _)| keys.ends_with("m=1")));
+        assert!(last.0.ends_with("m=0"));
+        let payload: String = chunks.iter().map(|(_, data)| *data).collect();
+        let mut pixels = Vec::new();
+        flate2::read::ZlibDecoder::new(&STANDARD.decode(payload).unwrap()[..])
+            .read_to_end(&mut pixels)
+            .unwrap();
+        assert_eq!(pixels, noise);
     }
 }

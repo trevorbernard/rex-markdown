@@ -9,6 +9,7 @@ mod reveal;
 mod rex;
 mod term;
 mod theme;
+mod tiles;
 mod viewer;
 mod watch;
 
@@ -66,19 +67,16 @@ struct HookCmd {}
 
 fn main() -> ExitCode {
     let args: Args = argh::from_env();
-    let result = match args.cmd {
-        Some(Cmd::Open(o)) => rex::open(&o.file),
-        Some(Cmd::ClaudeHook(_)) => {
+    let result = match (args.cmd, args.png) {
+        (Some(Cmd::Open(o)), _) => rex::open(&o.file),
+        (Some(Cmd::ClaudeHook(_)), _) => {
             rex::claude_hook();
             Ok(())
         }
-        None if args.png.is_some() => viewer::render_png(
-            args.file.as_deref(),
-            args.png.as_deref().unwrap(),
-            args.width,
-        )
-        .map_err(|e| e.to_string()),
-        None => viewer::run(viewer::Opts {
+        (None, Some(png)) => {
+            viewer::render_png(args.file.as_deref(), &png, args.width).map_err(|e| e.to_string())
+        }
+        (None, None) => viewer::run(viewer::Opts {
             file: args.file,
             follow: args.follow,
             at: args.at,

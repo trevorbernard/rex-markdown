@@ -33,6 +33,27 @@ pub struct Syntax {
     pub escape: Rgb,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Alerts {
+    pub note: Rgb,
+    pub tip: Rgb,
+    pub important: Rgb,
+    pub warning: Rgb,
+    pub caution: Rgb,
+}
+
+impl From<[Rgb; 5]> for Alerts {
+    fn from([note, tip, important, warning, caution]: [Rgb; 5]) -> Self {
+        Alerts {
+            note,
+            tip,
+            important,
+            warning,
+            caution,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     /// None draws nothing behind the text, so the terminal shows through.
@@ -48,7 +69,7 @@ pub struct Theme {
     pub rule: Rgba,
     pub quote_bar: Rgba,
     /// Note, tip, important, warning, caution. Caution also marks removals.
-    pub alerts: [Rgb; 5],
+    pub alerts: Alerts,
     pub syntax: Syntax,
     /// Above 1 tightens line spacing and gaps; below 1 loosens them.
     pub density: f32,
@@ -478,7 +499,7 @@ impl Config {
                 .rgb("code")
                 .or(pal.and_then(|p| p.inline_code))
                 .unwrap_or(fg),
-            alerts,
+            alerts: alerts.into(),
             syntax: match pal {
                 Some(p) => {
                     let [blue, green, mauve, yellow, red] = p.alerts;
@@ -546,7 +567,7 @@ mod tests {
         assert!(t.bg.is_none());
         assert_eq!(t.page, hex(0x24273a));
         assert_eq!(t.fg, hex(0xcad3f5));
-        assert_eq!(t.alerts[4], hex(0xed8796));
+        assert_eq!(t.alerts.caution, hex(0xed8796));
     }
 
     #[test]

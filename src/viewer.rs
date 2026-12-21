@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
@@ -13,15 +13,15 @@ use crate::highlight;
 use crate::kitty;
 use crate::layout::{self, Changes, Fonts, ImageCache, Layout};
 use crate::outline::{self, Outline};
-use crate::reveal::Reveal;
+use crate::reveal::{Reveal, Segment};
 use crate::rex::{self, Control, Resume};
-use crate::term::{self, Key, Replies, Size, Tty};
+use crate::term::{self, Event, Replies, Size, Tty};
 use crate::theme::{Config, Theme};
+use crate::tiles::{Ids, Piece, Pieces, Tiles};
 use crate::watch::Watch;
 
 const TILE: u32 = 512;
-/// Marks a scrollbar thumb in `sc_images` keys, beside text chunk numbers.
-const THUMB: u32 = 1 << 31;
+const CODE_W: u32 = 2048;
 const POLL: Duration = Duration::from_millis(250);
 /// Frame interval while text types in.
 const FRAME: Duration = Duration::from_millis(16);
@@ -36,6 +36,12 @@ pub struct Opts {
     pub file: Option<PathBuf>,
     pub follow: Option<PathBuf>,
     pub at: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Laid {
+    width: u32,
+    base: f32,
 }
 
 enum Source {
@@ -59,29 +65,20 @@ struct Viewer {
     layout: Layout,
     zoom: f32,
     animate: bool,
-    /// The typing reveal in progress, and how many placements each tile has.
+    /// The typing reveal in progress.
     reveal: Option<Reveal>,
-    parts: HashMap<u32, u32>,
     scroll: f32,
-    tiles: HashMap<u32, u32>,
-    /// Hash of each uploaded tile's pixels, by image id.
-    hashes: HashMap<u32, u64>,
-    /// Tiles of the previous layout, reused where their pixels are unchanged.
-    retired: HashMap<u32, u32>,
-    placed: HashSet<u32>,
+    scrolled_down: bool,
+    tiles: Tiles,
     /// Images of wide code blocks by (scroller key, chunk), the ones placed,
     /// and each block's sideways offset.
-    sc_images: HashMap<(u64, u32), u32>,
-    sc_placed: HashSet<u32>,
-    sc_off: HashMap<u64, f32>,
-    /// Tiles of a replaced layout, freed once the new ones are placed.
-    stale: Vec<u32>,
+    pieces: Pieces,
+    ids: Ids,
     /// Width and base size the current layout was made for.
-    laid: (u32, f32),
+    laid: Laid,
     relayout_at: Option<Instant>,
     /// Row the status line was last drawn on.
     status_row: u16,
-    next_id: u32,
     history: Vec<(PathBuf, f32)>,
     focused: bool,
     done_reported: bool,
@@ -152,8 +149,8 @@ pub fn run(opts: Opts) -> io::Result<()> {
         c.register(&block);
     }
     v.rewatch();
-    v.out
-        .extend_from_slice(b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J");
+    term::keep_panics();
+    v.tty.enter()?;
     // The first paint waits briefly for highlighters; later ones recolour.
     if v.warming
         .as_ref()
@@ -194,24 +191,21 @@ impl Viewer {
             source,
             src,
             doc,
-            layout: Layout::empty(),
+            layout: Layout::default(),
             zoom: config.scale,
             animate: config.animate,
             reveal: None,
-            parts: HashMap::new(),
             scroll: 0.0,
-            tiles: HashMap::new(),
-            hashes: HashMap::new(),
-            retired: HashMap::new(),
-            placed: HashSet::new(),
-            sc_images: HashMap::new(),
-            sc_placed: HashSet::new(),
-            sc_off: HashMap::new(),
-            stale: Vec::new(),
-            laid: (0, 0.0),
+            scrolled_down: true,
+            tiles: Tiles::default(),
+            pieces: Pieces::default(),
+            ids: Ids::new(first_id + 2),
+            laid: Laid {
+                width: 0,
+                base: 0.0,
+            },
             relayout_at: None,
             status_row: 0,
-            next_id: first_id + 2,
             history: Vec::new(),
             focused: control.is_none(),
             done_reported: false,
@@ -279,27 +273,12 @@ impl Viewer {
         self.dirty = true;
     }
 
-    /// Sets aside the current tiles: redrawing a tile reuses the old image if
-    /// its pixels come out the same. The rest are freed when replaced or evicted.
-    fn retire_tiles(&mut self) {
-        for (t, id) in self.tiles.drain() {
-            if let Some(old) = self.retired.insert(t, id) {
-                self.stale.push(old);
-            }
-        }
-    }
-
     /// Starts building highlighters for languages the document has just gained.
     fn warm(&mut self) {
         let missing = highlight::missing(&self.doc);
         if !missing.is_empty() {
             self.warming = highlight::warm(missing);
         }
-    }
-
-    fn free_image(&mut self, id: u32) {
-        self.hashes.remove(&id);
-        kitty::free(&mut self.out, id);
     }
 
     /// Watches the document's directory and the control file's.
@@ -318,11 +297,11 @@ impl Viewer {
 
     fn relayout(&mut self) {
         let anchor = self.layout.anchor(self.scroll);
-        self.retire_tiles();
+        self.tiles.retire();
         self.reveal = None;
         let dir = self.dir();
         let (base, width) = (self.base(), self.width());
-        self.laid = (width, base);
+        self.laid = Laid { width, base };
         self.layout = layout::layout(
             &self.doc,
             &mut self.fonts,
@@ -334,7 +313,7 @@ impl Viewer {
         );
         self.fonts.trim();
         self.layout
-            .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
+            .set_marks(&self.changes, self.theme.link, self.theme.alerts.caution);
         self.prune_scrollers();
         self.outline.generation += 1;
         self.outline.title = self.name();
@@ -348,7 +327,11 @@ impl Viewer {
     }
 
     fn resize(&mut self, size: Size) {
+        let doc_h = self.doc_h();
         self.size = size;
+        if self.doc_h() != doc_h {
+            self.tiles.retire();
+        }
         self.scroll = self.scroll.min(self.max_scroll());
         self.dirty = true;
         self.relayout_at = Some(Instant::now() + SETTLE);
@@ -358,17 +341,9 @@ impl Viewer {
     /// geometry is unchanged keeps its tiles, merely shifted; else relayout.
     fn resized(&mut self) {
         let (base, width) = (self.base(), self.width());
-        if self.theme.bg.is_none() && base == self.laid.1 {
-            let probe = layout::layout(
-                &Doc::default(),
-                &mut self.fonts,
-                &mut self.images,
-                Path::new("."),
-                self.theme,
-                width,
-                base,
-            );
-            if self.layout.same_geometry(&probe) {
+        if self.theme.bg.is_none() && base == self.laid.base {
+            let other = layout::geometry(&mut self.fonts, self.theme, width, base);
+            if self.layout.same_geometry(other) {
                 self.set_scroll(self.scroll);
                 return;
             }
@@ -379,6 +354,7 @@ impl Viewer {
     fn set_scroll(&mut self, s: f32) {
         let s = s.clamp(0.0, self.max_scroll()).round();
         if s != self.scroll {
+            self.scrolled_down = s > self.scroll;
             self.scroll = s;
             self.dirty = true;
             self.resume_at = Some(Instant::now() + Duration::from_secs(1));
@@ -425,11 +401,12 @@ impl Viewer {
             let (key, sy, sh, cw) = (s.key, s.y as u32, s.h as u32, s.content_w as i32);
             let vis_top = top.max(sy);
             let vis_bot = (top + area).min(sy + sh);
-            let off = self.sc_off.get(&key).copied().unwrap_or(0.0);
+            let off = self.pieces.offset(key);
             let (by, bh, tw) = (s.bar_y as u32, s.bar as u32, s.thumb_w() as u32);
             let tx = s.x as i32 + dx + s.thumb_x(off) as i32;
             let (b_top, b_bot) = (top.max(by), (top + area).min(by + bh));
-            if b_bot > b_top && tx >= 0 {
+            let thumb = Piece::Thumb { w: tw };
+            if b_bot > b_top && tx >= 0 && !self.pieces.refused(key, thumb) {
                 let id = self.ensure_thumb(i);
                 let src = [0, b_top - by, tw, b_bot - b_top];
                 kitty::place(&mut self.out, id, 1, tx as u32, b_top - top, cell, src, 1);
@@ -448,34 +425,42 @@ impl Viewer {
             if vis_bot <= vis_top || w <= 0 {
                 continue;
             }
-            for chunk in (vis_top - sy) / TILE..=(vis_bot - 1 - sy) / TILE {
-                let id = self.ensure_scroller(i, chunk);
-                let c_top = sy + chunk * TILE;
+            let (x0, sx, w) = (x0 as u32, sx as u32, w as u32);
+            for row in (vis_top - sy) / TILE..=(vis_bot - 1 - sy) / TILE {
+                let c_top = sy + row * TILE;
                 let (y0, y1) = (vis_top.max(c_top), vis_bot.min(c_top + TILE));
-                let src = [sx as u32, y0 - c_top, w as u32, y1 - y0];
-                kitty::place(&mut self.out, id, 1, x0 as u32, y0 - top, cell, src, 1);
-                now.insert(id);
+                for col in sx / CODE_W..=(sx + w - 1) / CODE_W {
+                    if self.pieces.refused(key, Piece::Text { row, col }) {
+                        continue;
+                    }
+                    let id = self.ensure_scroller(i, row, col);
+                    let c_left = col * CODE_W;
+                    let (x_lo, x_hi) = (sx.max(c_left), (sx + w).min(c_left + CODE_W));
+                    let src = [x_lo - c_left, y0 - c_top, x_hi - x_lo, y1 - y0];
+                    let px = x0 + (x_lo - sx);
+                    kitty::place(&mut self.out, id, 1, px, y0 - top, cell, src, 1);
+                    now.insert(id);
+                }
             }
         }
-        for id in self.sc_placed.difference(&now) {
-            kitty::unplace(&mut self.out, *id);
-        }
-        self.sc_placed = now;
+        self.pieces.show(&mut self.out, now);
     }
 
-    fn ensure_scroller(&mut self, i: usize, chunk: u32) -> u32 {
+    fn ensure_scroller(&mut self, i: usize, row: u32, col: u32) -> u32 {
         let s = &self.layout.scrollers[i];
-        if let Some(id) = self.sc_images.get(&(s.key, chunk)) {
-            return *id;
+        let piece = Piece::Text { row, col };
+        if let Some(id) = self.pieces.get(s.key, piece) {
+            return id;
         }
-        let (key, w, top) = (s.key, s.content_w as u32, chunk * TILE);
+        let (key, top, left) = (s.key, row * TILE, col * CODE_W);
+        let w = CODE_W.min(s.content_w as u32 - left);
         let h = TILE.min(s.h as u32 - top);
         let mut canvas = Canvas::new(w, h, top as i32, None);
-        self.layout.draw_scroller(i, &mut self.fonts, &mut canvas);
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.layout
+            .draw_scroller(i, &mut self.fonts, &mut canvas, left);
+        let id = self.ids.alloc();
         kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.sc_images.insert((key, chunk), id);
+        self.pieces.insert(key, piece, id);
         id
     }
 
@@ -483,41 +468,29 @@ impl Viewer {
     fn ensure_thumb(&mut self, i: usize) -> u32 {
         let s = &self.layout.scrollers[i];
         let (w, h) = (s.thumb_w() as u32, s.bar as u32);
-        let k = (s.key, THUMB | w);
-        if let Some(id) = self.sc_images.get(&k) {
-            return *id;
+        let (key, piece) = (s.key, Piece::Thumb { w });
+        if let Some(id) = self.pieces.get(key, piece) {
+            return id;
         }
         let mut canvas = Canvas::new(w, h, 0, None);
         s.draw_thumb(&mut canvas, 0.0, 0.0);
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.ids.alloc();
         kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.sc_images.insert(k, id);
+        self.pieces.insert(key, piece, id);
         id
     }
 
     /// Frees code-block images the current layout no longer has.
     fn prune_scrollers(&mut self) {
         let keys: HashSet<u64> = self.layout.scrollers.iter().map(|s| s.key).collect();
-        let gone: Vec<_> = self
-            .sc_images
-            .iter()
-            .filter(|((k, _), _)| !keys.contains(k))
-            .map(|(k, id)| (*k, *id))
-            .collect();
-        for (k, id) in gone {
-            self.sc_images.remove(&k);
-            self.sc_placed.remove(&id);
-            kitty::free(&mut self.out, id);
-        }
-        self.sc_off.retain(|k, _| keys.contains(k));
+        self.pieces.prune(&mut self.out, &keys);
     }
 
     /// Moves wide code block `i` sideways by `by` pixels.
     fn scroll_code(&mut self, i: usize, by: f32) {
         let s = &self.layout.scrollers[i];
         let max = (s.content_w - s.w).max(0.0);
-        let off = self.sc_off.entry(s.key).or_insert(0.0);
+        let off = self.pieces.offset_mut(s.key);
         let new = (*off + by).clamp(0.0, max).round();
         if new != *off {
             *off = new;
@@ -541,10 +514,10 @@ impl Viewer {
     }
 
     fn ensure_tile(&mut self, t: u32) -> u32 {
-        if let Some(id) = self.tiles.get(&t) {
-            return *id;
+        if let Some(id) = self.tiles.get(t) {
+            return id;
         }
-        let w = self.laid.0;
+        let w = self.laid.width;
         let top = t * TILE;
         let h = TILE.min(self.doc_h() - top);
         let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
@@ -552,18 +525,12 @@ impl Viewer {
         let mut hasher = DefaultHasher::new();
         (w, h, &canvas.data).hash(&mut hasher);
         let hash = hasher.finish();
-        if let Some(old) = self.retired.remove(&t) {
-            if self.hashes.get(&old) == Some(&hash) {
-                self.tiles.insert(t, old);
-                return old;
-            }
-            self.stale.push(old);
+        if let Some(id) = self.tiles.reuse(t, hash) {
+            return id;
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.ids.alloc();
         kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.hashes.insert(id, hash);
-        self.tiles.insert(t, id);
+        self.tiles.insert(t, id, hash);
         id
     }
 
@@ -580,14 +547,18 @@ impl Viewer {
 
     fn frame(&mut self) {
         self.out.extend_from_slice(b"\x1b[?2026h");
+        let started = Instant::now();
         let (top, area) = (self.scroll as u32, self.area_h());
         let cell = (self.size.cw as u32, self.size.ch as u32);
         // Tiles from a narrower or wider pane are shifted so the column stays put.
         let dx = self.shift();
         let (px, sx) = (dx.max(0) as u32, (-dx).max(0) as u32);
-        let sw = self.laid.0.saturating_sub(sx).min(self.width() - px);
+        let sw = self.laid.width.saturating_sub(sx).min(self.width() - px);
         let mut now = HashSet::new();
         for t in self.visible() {
+            if self.tiles.refused(t) {
+                continue;
+            }
             let id = self.ensure_tile(t);
             let tile_top = t * TILE;
             let vis_top = top.max(tile_top);
@@ -597,39 +568,34 @@ impl Viewer {
             }
             // While text types in, a tile shows as bands, each cut at the reveal.
             let segments = match &self.reveal {
-                Some(r) => r.segments(vis_top, vis_bot, Instant::now()),
-                None => vec![(vis_top, vis_bot, f32::INFINITY)],
+                Some(r) => r.segments(vis_top, vis_bot, started),
+                None => vec![Segment {
+                    top: vis_top,
+                    bottom: vis_bot,
+                    cut: None,
+                }],
             };
             let mut n = 0;
-            for (y0, y1, cut) in segments {
-                let w = if cut.is_finite() {
-                    ((cut - sx as f32).max(0.0) as u32).min(sw)
-                } else {
-                    sw
+            for s in segments {
+                let w = match s.cut {
+                    Some(cut) => ((cut - sx as f32).max(0.0) as u32).min(sw),
+                    None => sw,
                 };
-                if w == 0 || y1 <= y0 {
+                if w == 0 || s.bottom <= s.top {
                     continue;
                 }
                 n += 1;
-                let src = [sx, y0 - tile_top, w, y1 - y0];
-                kitty::place(&mut self.out, id, n, px, y0 - top, cell, src, 0);
+                let src = [sx, s.top - tile_top, w, s.bottom - s.top];
+                kitty::place(&mut self.out, id, n, px, s.top - top, cell, src, 0);
             }
-            for p in n + 1..=self.parts.insert(t, n).unwrap_or(0) {
+            for p in n + 1..=self.tiles.set_parts(t, n) {
                 kitty::unplace_part(&mut self.out, id, p);
             }
             now.insert(t);
         }
-        for t in self.placed.difference(&now) {
-            if let Some(id) = self.tiles.get(t).or(self.retired.get(t)) {
-                kitty::unplace(&mut self.out, *id);
-            }
-            self.parts.remove(t);
-        }
-        self.placed = now;
+        self.tiles.show(&mut self.out, now);
         self.place_scrollers(dx);
-        for id in std::mem::take(&mut self.stale) {
-            self.free_image(id);
-        }
+        self.tiles.free_stale(&mut self.out);
         let geom = outline::Geom {
             width: self.width(),
             area_h: area,
@@ -649,6 +615,9 @@ impl Viewer {
         self.status_line();
         self.out.extend_from_slice(b"\x1b[?2026l");
         self.flush();
+        if let Some(reveal) = &mut self.reveal {
+            reveal.begin(Instant::now());
+        }
     }
 
     fn status_line(&mut self) {
@@ -685,7 +654,7 @@ impl Viewer {
     }
 
     /// Uploads one tile near the viewport, or evicts far ones. Returns true if it did work.
-    fn prefetch(&mut self) -> bool {
+    fn prefetch(&mut self, idle: bool) -> bool {
         let area = self.area_h();
         let n = self.doc_h().div_ceil(TILE);
         let (top, doc_h) = (self.scroll as u32, self.doc_h());
@@ -693,30 +662,22 @@ impl Viewer {
             (top.saturating_sub(d) / TILE)..=((top + area + d).min(doc_h - 1) / TILE).min(n - 1)
         };
         let far = near(area * 4);
-        let evict: Vec<u32> = (self.tiles.keys())
-            .chain(self.retired.keys())
-            .filter(|t| !far.contains(t))
-            .copied()
-            .collect();
-        for t in &evict {
-            if let Some(id) = self.tiles.remove(t) {
-                self.free_image(id);
-            }
-            if let Some(id) = self.retired.remove(t) {
-                self.free_image(id);
-            }
-        }
+        let evicted = self.tiles.evict(&mut self.out, &far);
         let want = near(area * 2);
-        let below = (*self.visible().end()..=*want.end()).find(|t| !self.tiles.contains_key(t));
-        let above = (*want.start()..*self.visible().start())
-            .rev()
-            .find(|t| !self.tiles.contains_key(t));
-        if let Some(t) = below.or(above) {
+        let missing = |t: &u32| !self.tiles.contains(*t) && !self.tiles.refused(*t);
+        let below = (*self.visible().end()..=*want.end()).find(missing);
+        let above = (*want.start()..*self.visible().start()).rev().find(missing);
+        let next = if self.scrolled_down {
+            below.or(above)
+        } else {
+            above.or(below)
+        };
+        let fetched = next.filter(|_| idle);
+        if let Some(t) = fetched {
             self.ensure_tile(t);
         }
-        let did = !evict.is_empty() || below.or(above).is_some();
         self.flush();
-        did
+        evicted || fetched.is_some()
     }
 
     fn flush(&mut self) {
@@ -934,8 +895,8 @@ impl Viewer {
         if self.changes != Changes::default() {
             self.changes = Changes::default();
             self.layout
-                .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
-            self.retire_tiles();
+                .set_marks(&self.changes, self.theme.link, self.theme.alerts.caution);
+            self.tiles.retire();
         }
     }
 
@@ -958,22 +919,22 @@ impl Viewer {
     }
 
     /// Keys while the outline panel is open from the keyboard. Returns true if handled.
-    fn outline_key(&mut self, k: &Key) -> bool {
+    fn outline_key(&mut self, k: &Event) -> bool {
         let n = outline::entries(&self.layout.headings).len();
         let sel = self.outline.sel.unwrap_or_else(|| self.current_heading());
         match k {
-            Key::Char('j') | Key::Down | Key::Ctrl('n') => {
+            Event::Char('j') | Event::Down | Event::Ctrl('n') => {
                 self.outline.sel = Some((sel + 1).min(n.saturating_sub(1)))
             }
-            Key::Char('k') | Key::Up | Key::Ctrl('p') => {
+            Event::Char('k') | Event::Up | Event::Ctrl('p') => {
                 self.outline.sel = Some(sel.saturating_sub(1))
             }
-            Key::Char('\n') => {
+            Event::Char('\n') => {
                 self.outline.open = false;
                 self.outline.sel = None;
                 self.jump_heading(sel);
             }
-            Key::Esc | Key::Char('t') | Key::Char('q') => {
+            Event::Esc | Event::Char('t') | Event::Char('q') => {
                 self.outline.open = false;
                 self.outline.sel = None;
             }
@@ -983,7 +944,7 @@ impl Viewer {
     }
 
     /// Returns false to quit.
-    fn key(&mut self, k: Key) -> bool {
+    fn handle(&mut self, k: Event) -> bool {
         let line = (self.base() * 1.55 * 2.0).round();
         let page = self.area_h() as f32 * 0.9;
         let s = self.scroll;
@@ -991,12 +952,12 @@ impl Viewer {
             return true;
         }
         match k {
-            Key::Char('q') | Key::Ctrl('c') => return false,
-            Key::Char('t') => {
+            Event::Char('q') | Event::Ctrl('c') => return false,
+            Event::Char('t') => {
                 self.outline.open = true;
                 self.outline.sel = Some(self.current_heading());
             }
-            Key::Char('w') => {
+            Event::Char('w') => {
                 self.theme.full = !self.theme.full;
                 self.relayout();
                 self.flash(if self.theme.full {
@@ -1005,12 +966,12 @@ impl Viewer {
                     "fixed width"
                 });
             }
-            Key::Char(']') => self.step_heading(true),
-            Key::Char('[') => self.step_heading(false),
-            Key::Char('c') => self.step_change(true),
-            Key::Char('C') => self.step_change(false),
-            Key::Esc => self.clear_changes(),
-            Key::Char('y') => {
+            Event::Char(']') => self.step_heading(true),
+            Event::Char('[') => self.step_heading(false),
+            Event::Char('c') => self.step_change(true),
+            Event::Char('C') => self.step_change(false),
+            Event::Esc => self.clear_changes(),
+            Event::Char('y') => {
                 let (top, bot) = (self.scroll, self.scroll + self.area_h() as f32);
                 let code = self
                     .layout
@@ -1023,7 +984,7 @@ impl Viewer {
                     None => self.flash("no code block in view"),
                 }
             }
-            Key::Move(x, y) => {
+            Event::Move(x, y) => {
                 let (px, py) = self.pane_px(x, y);
                 let hover = self.outline.contains(px, py);
                 let sel = if hover {
@@ -1039,44 +1000,46 @@ impl Viewer {
                     self.dirty = true;
                 }
             }
-            Key::Char('j') | Key::Down | Key::Ctrl('e') | Key::Ctrl('n') => {
+            Event::Char('j') | Event::Down | Event::Ctrl('e') | Event::Ctrl('n') => {
                 self.set_scroll(s + line)
             }
-            Key::Char('k') | Key::Up | Key::Ctrl('y') | Key::Ctrl('p') => self.set_scroll(s - line),
+            Event::Char('k') | Event::Up | Event::Ctrl('y') | Event::Ctrl('p') => {
+                self.set_scroll(s - line)
+            }
             // Rex sends one wheel event per row of trackpad travel: move one row,
             // so the page tracks the finger.
-            Key::WheelDown => self.set_scroll(s + self.size.ch as f32),
-            Key::WheelUp => self.set_scroll(s - self.size.ch as f32),
-            Key::WheelLeft(..) | Key::WheelRight(..) | Key::Left | Key::Right => {
+            Event::WheelDown => self.set_scroll(s + self.size.ch as f32),
+            Event::WheelUp => self.set_scroll(s - self.size.ch as f32),
+            Event::WheelLeft(..) | Event::WheelRight(..) | Event::Left | Event::Right => {
                 let ch = self.size.ch as f32;
                 let (at, step) = match k {
-                    Key::WheelLeft(x, y) => (Some((x, y)), -ch),
-                    Key::WheelRight(x, y) => (Some((x, y)), ch),
-                    Key::Left => (None, -ch * 3.0),
+                    Event::WheelLeft(x, y) => (Some((x, y)), -ch),
+                    Event::WheelRight(x, y) => (Some((x, y)), ch),
+                    Event::Left => (None, -ch * 3.0),
                     _ => (None, ch * 3.0),
                 };
                 if let Some(i) = self.scroller_near(at) {
                     self.scroll_code(i, step);
                 }
             }
-            Key::Char(' ') | Key::PageDown | Key::Ctrl('f') => self.set_scroll(s + page),
-            Key::Char('b') | Key::PageUp | Key::Ctrl('b') => self.set_scroll(s - page),
-            Key::Char('d') | Key::Ctrl('d') => self.set_scroll(s + page / 2.0),
-            Key::Char('u') | Key::Ctrl('u') => self.set_scroll(s - page / 2.0),
-            Key::Char('g') | Key::Home => self.set_scroll(0.0),
-            Key::Char('G') | Key::End => self.set_scroll(f32::MAX),
-            Key::Char('r') => self.reload(),
-            Key::Char('+') | Key::Char('=') => self.rezoom(self.zoom * 1.1),
-            Key::Char('-') => self.rezoom(self.zoom / 1.1),
-            Key::Char('0') => self.rezoom(1.0),
-            Key::Char('h') | Key::Backspace => {
+            Event::Char(' ') | Event::PageDown | Event::Ctrl('f') => self.set_scroll(s + page),
+            Event::Char('b') | Event::PageUp | Event::Ctrl('b') => self.set_scroll(s - page),
+            Event::Char('d') | Event::Ctrl('d') => self.set_scroll(s + page / 2.0),
+            Event::Char('u') | Event::Ctrl('u') => self.set_scroll(s - page / 2.0),
+            Event::Char('g') | Event::Home => self.set_scroll(0.0),
+            Event::Char('G') | Event::End => self.set_scroll(f32::MAX),
+            Event::Char('r') => self.reload(),
+            Event::Char('+') | Event::Char('=') => self.rezoom(self.zoom * 1.1),
+            Event::Char('-') => self.rezoom(self.zoom / 1.1),
+            Event::Char('0') => self.rezoom(1.0),
+            Event::Char('h') | Event::Backspace => {
                 if let Some((p, scroll)) = self.history.pop()
                     && self.load(&p).is_ok()
                 {
                     self.set_scroll(scroll);
                 }
             }
-            Key::Click(x, y) => {
+            Event::Click(x, y) => {
                 let (px, py) = self.pane_px(x, y);
                 if let Some(e) = self.outline.row_at(px, py) {
                     self.outline.open = false;
@@ -1095,7 +1058,7 @@ impl Viewer {
                     self.copy_code(text);
                 }
             }
-            Key::FocusIn => {
+            Event::FocusIn => {
                 self.focused = true;
                 if self.done_reported {
                     self.done_reported = false;
@@ -1105,49 +1068,38 @@ impl Viewer {
             }
             // Leaving the pane counts as having seen the page: later changes
             // are marked against this version.
-            Key::FocusOut => {
+            Event::FocusOut => {
                 self.focused = false;
                 self.outline.hover = false;
                 self.baseline = diff::sources(&self.src, &self.doc);
             }
+            Event::Foreground(c) => {
+                self.term_colors.0 = Some(c);
+                self.retheme();
+            }
+            Event::Background(c) => {
+                self.term_colors.1 = Some(c);
+                self.ask_colors.clear();
+                self.retheme();
+            }
             // The terminal dropped a tile (Rex frees image data on ED, for one):
             // forget it so the next frame uploads it again.
-            Key::Color(code, c) => {
-                if code == 10 {
-                    self.term_colors.0 = Some(c);
-                } else {
-                    self.term_colors.1 = Some(c);
-                    self.ask_colors.clear();
-                }
-                let (fg, bg) = self.term_colors;
-                let theme = self.config.theme(fg, bg);
-                if (theme.fg, theme.bg, theme.code_fg)
-                    != (self.theme.fg, self.theme.bg, self.theme.code_fg)
-                {
-                    self.theme = theme;
-                    self.relayout();
-                }
-            }
-            Key::ImageGone(id) if self.outline.lost(id) => {}
-            Key::ImageGone(id) if self.sc_images.values().any(|i| *i == id) => {
-                self.sc_images.retain(|_, i| *i != id);
-                self.sc_placed.remove(&id);
-            }
-            Key::ImageGone(id) => {
-                if let Some(t) = self
-                    .tiles
-                    .iter()
-                    .find_map(|(t, i)| (*i == id).then_some(*t))
-                {
-                    self.tiles.remove(&t);
-                    self.placed.remove(&t);
-                }
-                self.hashes.remove(&id);
-                self.retired.retain(|_, i| *i != id);
-            }
+            Event::ImageGone(id) if self.outline.lost(id) => {}
+            Event::ImageGone(id) if self.pieces.lost(id, Instant::now()) => {}
+            Event::ImageGone(id) => self.tiles.lost(id, Instant::now()),
             _ => {}
         }
         true
+    }
+
+    fn retheme(&mut self) {
+        let (fg, bg) = self.term_colors;
+        let theme = self.config.theme(fg, bg);
+        if (theme.fg, theme.bg, theme.code_fg) != (self.theme.fg, self.theme.bg, self.theme.code_fg)
+        {
+            self.theme = theme;
+            self.relayout();
+        }
     }
 
     fn rezoom(&mut self, z: f32) {
@@ -1157,14 +1109,15 @@ impl Viewer {
     }
 
     fn event_loop(&mut self) -> io::Result<()> {
-        let mut input = Vec::new();
+        let mut pending = Vec::new();
         let mut last_poll = Instant::now();
         loop {
             if self.dirty {
                 self.frame();
                 self.dirty = false;
             }
-            let timeout = if self.prefetch() {
+            let idle = self.relayout_at.is_none() && !self.tty.wait(Duration::ZERO);
+            let timeout = if self.prefetch(idle) {
                 Duration::ZERO
             } else {
                 let poll = if self.reveal.is_some() { FRAME } else { POLL };
@@ -1174,14 +1127,15 @@ impl Viewer {
                 })
             };
             let warming = self.warming.as_ref().map(|w| w.as_fd());
-            let (key, ready) = self.tty.wait_with(timeout, &[self.watch.fd(), warming]);
+            let (input, [watched, warmed]) =
+                self.tty.wait_with(timeout, [self.watch.fd(), warming]);
             if term::terminated() {
                 return Ok(());
             }
-            if ready[0] && self.watch.drain() {
+            if watched && self.watch.drain() {
                 self.poll_files();
             }
-            if ready[1] {
+            if warmed {
                 self.warming = None;
                 self.relayout();
             }
@@ -1196,11 +1150,11 @@ impl Viewer {
                 }
                 self.dirty = true;
             }
-            if key {
-                self.tty.read_some(&mut input)?;
-                for k in crate::term::parse_keys(&mut input) {
-                    let moved = matches!(k, Key::Move(..));
-                    if !self.key(k) {
+            if input {
+                self.tty.read_some(&mut pending)?;
+                for k in term::parse_events(&mut pending) {
+                    let moved = matches!(k, Event::Move(..));
+                    if !self.handle(k) {
                         return Ok(());
                     }
                     // Pointer motion redraws only when it changes the outline.
@@ -1215,7 +1169,11 @@ impl Viewer {
             }
             if self.relayout_at.is_some_and(|t| Instant::now() >= t) {
                 self.relayout_at = None;
-                if self.laid != (self.width(), self.base()) {
+                let now = Laid {
+                    width: self.width(),
+                    base: self.base(),
+                };
+                if self.laid != now {
                     self.resized();
                 }
             }
@@ -1239,16 +1197,8 @@ impl Viewer {
     }
 
     fn shutdown(&mut self) {
-        self.retire_tiles();
-        let all: Vec<u32> = self
-            .retired
-            .drain()
-            .map(|(_, id)| id)
-            .chain(self.stale.drain(..))
-            .collect();
-        for id in all {
-            self.free_image(id);
-        }
+        self.tiles.free_all(&mut self.out);
+        self.pieces.free_all(&mut self.out);
         self.outline.free(&mut self.out);
         rex::status_clear(&mut self.out);
         // A viewer ended by a signal (its pane or the server going away) keeps
@@ -1256,8 +1206,6 @@ impl Viewer {
         if let Some(r) = self.resume.as_ref().filter(|_| !term::terminated()) {
             r.clear(&mut self.out);
         }
-        self.out
-            .extend_from_slice(b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l");
         self.flush();
         if let (Some((c, _)), Some(block)) = (&self.control, own_block()) {
             c.unregister(&block);
@@ -1312,6 +1260,8 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn pane(cols: u16, rows: u16) -> Size {
@@ -1327,9 +1277,229 @@ mod tests {
         let doc = doc::parse(&read.1);
         let config = Config::parse("animate = false");
         let replies = Replies::default();
-        let mut v = Viewer::new(Tty::null(), size, replies, config, read, doc, None);
+        let mut v = Viewer::new(Tty::fake(), size, replies, config, read, doc, None);
         v.relayout();
         v
+    }
+
+    fn fixed(src: &str, size: Size) -> Viewer {
+        let doc = doc::parse(src);
+        let config = Config::parse("animate = false\nwidth = fixed");
+        let read = (Source::Stdin, src.to_string());
+        let replies = Replies::default();
+        let mut v = Viewer::new(Tty::fake(), size, replies, config, read, doc, None);
+        v.relayout();
+        v
+    }
+
+    fn sent(v: &mut Viewer) -> String {
+        String::from_utf8_lossy(&v.tty.take_output()).into_owned()
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Transmit {
+        id: u32,
+        w: u32,
+        h: u32,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Placement {
+        id: u32,
+        row: u32,
+        col: u32,
+        px: u32,
+        src: [u32; 4],
+        z: i32,
+    }
+
+    fn fields(command: &str) -> HashMap<&str, i64> {
+        let keys = command.split(';').next().unwrap();
+        keys.split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .filter_map(|(k, v)| Some((k, v.parse().ok()?)))
+            .collect()
+    }
+
+    fn transmits(sent: &str) -> Vec<Transmit> {
+        sent.split("\x1b_G")
+            .skip(1)
+            .filter(|c| c.starts_with("a=t,"))
+            .map(fields)
+            .map(|f| Transmit {
+                id: f["i"] as u32,
+                w: f["s"] as u32,
+                h: f["v"] as u32,
+            })
+            .collect()
+    }
+
+    fn placements(sent: &str) -> Vec<Placement> {
+        let mut out = Vec::new();
+        let mut parts = sent.split("\x1b_G");
+        let mut before = parts.next().unwrap();
+        for part in parts {
+            if part.starts_with("a=p,") && part.contains(",x=") {
+                let cursor = before.rsplit("\x1b[").next().unwrap();
+                let (row, col) = cursor.trim_end_matches('H').split_once(';').unwrap();
+                let f = fields(part.split("\x1b\\").next().unwrap());
+                out.push(Placement {
+                    id: f["i"] as u32,
+                    row: row.parse().unwrap(),
+                    col: col.parse().unwrap(),
+                    px: (col.parse::<u32>().unwrap() - 1) * 10 + f["X"] as u32,
+                    src: ["x", "y", "w", "h"].map(|k| f[k] as u32),
+                    z: f["z"] as i32,
+                });
+            }
+            before = part;
+        }
+        out
+    }
+
+    fn paragraphs(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("Paragraph {i}.")).collect()
+    }
+
+    fn sizes(sent: &str) -> Vec<(u32, u32)> {
+        transmits(sent).iter().map(|t| (t.w, t.h)).collect()
+    }
+
+    #[test]
+    fn a_short_page_is_redrawn_to_the_height_of_a_taller_pane() {
+        let mut v = viewer((Source::Stdin, "Short.".into()), pane(100, 30));
+        v.frame();
+        assert_eq!(sizes(&sent(&mut v)), [(1000, 512), (1000, 68)]);
+        v.resize(pane(100, 40));
+        v.frame();
+        assert_eq!(sizes(&sent(&mut v)), [(1000, 268)]);
+    }
+
+    #[test]
+    fn a_very_wide_code_block_is_drawn_in_pieces() {
+        let src = format!("```\n{}\n```\n", "x".repeat(6000));
+        let mut v = viewer((Source::Stdin, src), pane(100, 30));
+        let s = &v.layout.scrollers[0];
+        let (window, content, height) = (s.w as u32, s.content_w as u32, s.h as u32);
+        assert!(content > 10 * CODE_W, "{content}");
+        v.frame();
+        let first = sent(&mut v);
+        assert!(
+            sizes(&first).contains(&(CODE_W, height)),
+            "{:?}",
+            sizes(&first)
+        );
+        v.scroll_code(0, (CODE_W - 100) as f32);
+        v.frame();
+        let moved = sent(&mut v);
+        assert_eq!(sizes(&moved), [(CODE_W, height)]);
+        let text: Vec<Placement> = placements(&moved)
+            .into_iter()
+            .filter(|p| p.z == 1 && p.src[3] == height)
+            .collect();
+        let srcs: Vec<[u32; 4]> = text.iter().map(|p| p.src).collect();
+        assert_eq!(
+            srcs,
+            [[CODE_W - 100, 0, 100, height], [0, 0, window - 100, height]]
+        );
+        assert_eq!(text[1].px, text[0].px + 100);
+        assert_ne!(text[0].id, text[1].id);
+    }
+
+    #[test]
+    fn an_image_the_terminal_keeps_refusing_is_given_up_on() {
+        let mut v = viewer((Source::Stdin, paragraphs(80).join("\n\n")), pane(100, 80));
+        v.frame();
+        let mut lost = transmits(&sent(&mut v))[0].id;
+        for _ in 0..2 {
+            assert!(v.handle(Event::ImageGone(lost)));
+            v.frame();
+            let again = transmits(&sent(&mut v));
+            assert_eq!(again.len(), 1);
+            lost = again[0].id;
+        }
+        assert!(v.handle(Event::ImageGone(lost)));
+        v.frame();
+        let after = sent(&mut v);
+        assert_eq!(transmits(&after), []);
+        assert_eq!(placements(&after).len(), 3);
+    }
+
+    #[test]
+    fn prefetch_waits_for_idle_and_fetches_the_way_the_page_is_moving() {
+        let mut v = viewer((Source::Stdin, paragraphs(400).join("\n\n")), pane(100, 30));
+        v.set_scroll(6000.0);
+        v.frame();
+        assert_eq!(*v.visible().start(), 11);
+        assert_eq!(*v.visible().end(), 12);
+        sent(&mut v);
+        assert!(!v.prefetch(false));
+        assert_eq!(transmits(&sent(&mut v)), []);
+        assert!(v.prefetch(true));
+        assert!(v.tiles.contains(13) && !v.tiles.contains(10));
+        v.set_scroll(5990.0);
+        assert!(v.prefetch(true));
+        assert!(v.tiles.contains(10) && !v.tiles.contains(14));
+        assert_eq!(transmits(&sent(&mut v)).len(), 2);
+    }
+
+    #[test]
+    fn a_relayout_with_the_same_pixels_uploads_nothing() {
+        let mut v = viewer((Source::Stdin, paragraphs(80).join("\n\n")), pane(100, 80));
+        v.frame();
+        let first = sent(&mut v);
+        assert_eq!(transmits(&first).len(), 4);
+        v.relayout();
+        v.frame();
+        let again = sent(&mut v);
+        assert_eq!(transmits(&again), []);
+        assert_eq!(placements(&again), placements(&first));
+    }
+
+    #[test]
+    fn an_edit_uploads_only_the_tile_it_touches() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-tile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let mut paras = paragraphs(80);
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 80));
+        v.frame();
+        let first = transmits(&sent(&mut v));
+        let block = (0..80)
+            .find(|&i| v.layout.block_top(i).unwrap() > 512.0 + 40.0)
+            .unwrap();
+        assert!(v.layout.block_top(block + 1).unwrap() < 1024.0);
+        paras[block] = format!("Paragraph {block}!");
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        v.reload();
+        v.frame();
+        let after = sent(&mut v);
+        let sizes = |t: &[Transmit]| t.iter().map(|t| (t.w, t.h)).collect::<Vec<_>>();
+        assert_eq!(sizes(&transmits(&after)), [(1000, 512)]);
+        let kept: Vec<u32> = placements(&after).iter().map(|p| p.id).collect();
+        assert_eq!(kept[0], first[0].id);
+        assert_ne!(kept[1], first[1].id);
+        assert_eq!(kept[2..], [first[2].id, first[3].id]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_resized_pane_keeps_the_column_centred_before_it_relayouts() {
+        let mut v = fixed(&paragraphs(80).join("\n\n"), pane(200, 30));
+        v.frame();
+        let wide = placements(&sent(&mut v));
+        assert_eq!((wide[0].col, wide[0].src), (1, [0, 0, 2000, 512]));
+        v.resize(pane(150, 30));
+        v.frame();
+        let narrow = placements(&sent(&mut v));
+        assert_eq!((narrow[0].col, narrow[0].src), (1, [250, 0, 1500, 512]));
+        assert_eq!(narrow[0].id, wide[0].id);
+        v.resize(pane(240, 30));
+        v.frame();
+        let wider = placements(&sent(&mut v));
+        assert_eq!((wider[0].col, wider[0].src), (21, [0, 0, 2000, 512]));
+        assert_eq!(wider[0].id, wide[0].id);
     }
 
     #[test]
@@ -1353,7 +1523,7 @@ mod tests {
         let span = |v: &Viewer| v.layout.block_top(30).unwrap()..v.layout.block_top(31).unwrap();
         let before = span(&v);
         v.set_scroll((before.start + before.end) / 2.0);
-        assert!(v.key(Key::Char('w')));
+        assert!(v.handle(Event::Char('w')));
         let after = span(&v);
         assert!(after.start > before.start * 1.5, "{before:?} -> {after:?}");
         assert!(after.contains(&v.scroll), "{} not in {after:?}", v.scroll);
