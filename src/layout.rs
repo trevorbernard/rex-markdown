@@ -15,6 +15,7 @@ use pulldown_cmark::{Alignment, BlockQuoteKind, HeadingLevel};
 use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
 use crate::doc::{Block, Doc, Row, Span, SpanStyle, local_path, slug};
 use crate::highlight::{self, Lang};
+use crate::raster::{Rasters, Shown, downscale};
 use crate::theme::{Measure, Theme};
 use crate::watch::Stamp;
 
@@ -155,7 +156,7 @@ impl<T> Cached<T> {
 /// Decoded images by path.
 #[derive(Default)]
 pub struct ImageCache {
-    raster: HashMap<PathBuf, Cached<Raster>>,
+    pub rasters: Rasters,
     svg: HashMap<PathBuf, Cached<Svg>>,
     /// The viewer's fonts, for SVG text; copied when the first SVG loads.
     fonts: Option<Arc<SvgFonts>>,
@@ -167,14 +168,11 @@ impl ImageCache {
     }
 
     pub fn stale(&self) -> bool {
-        self.raster.iter().any(|(path, image)| image.stale(path))
-            || self.svg.iter().any(|(path, image)| image.stale(path))
+        self.rasters.stale() || self.svg.iter().any(|(path, image)| image.stale(path))
     }
 
     fn forget_use(&mut self) {
-        self.raster
-            .values_mut()
-            .for_each(|image| image.used = false);
+        self.rasters.forget_use();
         self.svg.values_mut().for_each(|image| image.used = false);
     }
 }
@@ -218,38 +216,6 @@ fn svg_fonts(db: &fontdb::Database) -> SvgFonts {
     out.set_serif_family(db.family_name(&fontdb::Family::Serif));
     out.set_monospace_family(db.family_name(&fontdb::Family::Monospace));
     out
-}
-
-fn downscale(img: &RgbaImage, w: u32) -> Arc<RgbaImage> {
-    let w = w.max(1);
-    let h = (img.height() as f32 * w as f32 / img.width() as f32)
-        .round()
-        .max(1.0) as u32;
-    let filter = image::imageops::FilterType::Triangle;
-    Arc::new(image::imageops::resize(img, w, h, filter))
-}
-
-struct Raster {
-    full: Arc<RgbaImage>,
-    fitted: Option<Arc<RgbaImage>>,
-}
-
-impl Raster {
-    fn load(path: &Path) -> Option<Self> {
-        let full = Arc::new(image::open(path).ok()?.to_rgba8());
-        Some(Raster { full, fitted: None })
-    }
-
-    fn fit(&mut self, max_w: f32) -> Arc<RgbaImage> {
-        if self.full.width() as f32 <= max_w {
-            return self.full.clone();
-        }
-        let w = max_w as u32;
-        match &self.fitted {
-            Some(img) if img.width() == w => img.clone(),
-            _ => self.fitted.insert(downscale(&self.full, w)).clone(),
-        }
-    }
 }
 
 /// A parsed SVG and its last rasterization, kept while the size holds.
@@ -1428,13 +1394,27 @@ impl<'a> Ctx<'a> {
                         Some((img, hashed((&path, svg.stamp))))
                     })
             }
-            Some(path) => {
-                let cached = self.images.raster.entry(path.clone()).or_default();
-                cached
-                    .refresh(&path, || Raster::load(&path))
-                    .map(|raster| (raster.picture.fit(w), hashed((&path, raster.stamp))))
-            }
+            Some(path) => match self.images.rasters.fit(&path, w) {
+                Some(Shown::Picture { img, stamp, draft }) => {
+                    Some((img, hashed((&path, stamp, draft))))
+                }
+                Some(Shown::Blank { w, h }) => {
+                    let (w, h) = (w as f32, h as f32);
+                    let item = Item::Rect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        r: 0.0,
+                        color: self.theme.code_bg,
+                    };
+                    self.push(y, y + h, item);
+                    return y + h;
+                }
+                None => None,
+            },
         };
+
         let Some((img, src)) = found else {
             let mut st = self.body(self.theme.muted);
             st.weight = Weight::NORMAL;
@@ -1445,7 +1425,7 @@ impl<'a> Ctx<'a> {
             return y + self.text(&[span], x, y, w, st);
         };
         let img = if img.width() as f32 > w {
-            downscale(&img, w as u32)
+            downscale(&img, w)
         } else {
             img
         };
@@ -1926,6 +1906,22 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layout(
+        doc: &Doc,
+        fonts: &mut Fonts,
+        images: &mut ImageCache,
+        dir: &Path,
+        theme: Theme,
+        width: u32,
+        base: f32,
+    ) -> Layout {
+        let first = super::layout(doc, fonts, images, dir, theme, width, base);
+        if images.rasters.finish() {
+            return super::layout(doc, fonts, images, dir, theme, width, base);
+        }
+        first
+    }
 
     fn geom(fonts: &mut Fonts, width: u32) -> Geometry {
         let theme = crate::theme::Config::parse("width = fixed").theme(None, None);

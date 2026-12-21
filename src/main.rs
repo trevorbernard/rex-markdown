@@ -5,6 +5,7 @@ mod highlight;
 mod kitty;
 mod layout;
 mod outline;
+mod raster;
 mod reveal;
 mod rex;
 mod term;

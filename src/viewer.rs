@@ -347,10 +347,25 @@ impl Viewer {
         self.warming.take_if(ready);
     }
 
-    fn recolour(&mut self) {
-        let reveal = self.reveal.take();
+    fn refresh(&mut self) {
+        let (reveal, height) = (self.reveal.take(), self.layout.height);
         self.relayout();
-        self.reveal = reveal;
+        self.reveal = reveal.filter(|_| self.layout.height == height);
+    }
+
+    fn lay_out(&mut self) {
+        let old = std::mem::take(&mut self.layout);
+        self.fonts.recycle(old);
+        let dir = self.dir();
+        self.layout = layout::layout(
+            &self.doc,
+            &mut self.fonts,
+            &mut self.images,
+            &dir,
+            self.theme,
+            self.laid.width,
+            self.laid.base,
+        );
     }
 
     /// Watches the document's directory and the control file's.
@@ -369,22 +384,15 @@ impl Viewer {
 
     fn relayout(&mut self) {
         let anchor = self.layout.anchor(self.scroll);
-        self.fonts.recycle(std::mem::take(&mut self.layout));
         self.tiles.relaid();
         self.reveal = None;
-        let dir = self.dir();
         let (base, width) = (self.base(), self.width());
         let grown = base / self.laid.base;
         self.laid = Laid { width, base };
-        self.layout = layout::layout(
-            &self.doc,
-            &mut self.fonts,
-            &mut self.images,
-            &dir,
-            self.theme,
-            width,
-            base,
-        );
+        self.lay_out();
+        if self.images.rasters.wait_for_new(WARM_WAIT) {
+            self.lay_out();
+        }
         self.fonts.trim();
         self.layout
             .set_marks(&self.changes, self.theme.link, self.theme.alerts.caution);
@@ -1281,8 +1289,10 @@ impl Viewer {
                 })
             };
             let warming = self.warming.as_ref().map(|w| w.as_fd());
-            let (input, [watched, warmed]) =
-                self.tty.wait_with(timeout, [self.watch.fd(), warming]);
+            let decoded = self.images.rasters.fd();
+            let (input, [watched, warmed, _]) = self
+                .tty
+                .wait_with(timeout, [self.watch.fd(), warming, decoded]);
             if term::terminated() {
                 return Ok(());
             }
@@ -1290,9 +1300,12 @@ impl Viewer {
                 let finished = self.watch.drain();
                 self.poll_files(&finished, Instant::now());
             }
+            if self.images.rasters.receive() {
+                self.refresh();
+            }
             if warmed {
                 self.warming = None;
-                self.recolour();
+                self.refresh();
             }
             if self.ask_colors.last().is_some_and(|t| *t <= Instant::now()) {
                 self.ask_colors.pop();
@@ -1396,15 +1409,13 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
         eprintln!("rex-markdown: {problem}");
     }
     let theme = config.theme(None, None);
-    let layout = layout::layout(
-        &doc,
-        &mut fonts,
-        &mut ImageCache::new(),
-        &dir,
-        theme,
-        width,
-        28.0,
-    );
+    let mut images = ImageCache::new();
+    let layout = loop {
+        let layout = layout::layout(&doc, &mut fonts, &mut images, &dir, theme, width, 28.0);
+        if !images.rasters.finish() {
+            break layout;
+        }
+    };
     let t2 = Instant::now();
     let h = layout.height.ceil() as u32;
     let mut canvas = Canvas::new(width, h, 0, theme.bg);
@@ -1709,6 +1720,12 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
             }
         }
         sent
+    }
+
+    fn arrive(v: &mut Viewer) {
+        if v.images.rasters.finish() {
+            v.refresh();
+        }
     }
 
     fn settled(v: &mut Viewer) {
@@ -2332,7 +2349,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         std::fs::write(&path, "Text.\n\n```lua\nlocal x = 1\n```\n").unwrap();
         v.reload();
         assert!(v.reveal.is_some());
-        v.recolour();
+        v.refresh();
         assert!(v.reveal.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2388,6 +2405,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         paint(40, 30, [255, 0, 0]);
         vector(20);
         v.poll_files(&[], Instant::now());
+        arrive(&mut v);
         shows_the_page(&mut v, screen, "created");
         assert_eq!(red(&mut v), 40 * 30);
         let short = green(&mut v);
@@ -2397,7 +2415,10 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         paint(60, 50, [255, 0, 0]);
         vector(100);
         v.poll_files(&[], Instant::now());
+        assert_eq!(red(&mut v), 40 * 30);
+        arrive(&mut v);
         let sent = shows_the_page(&mut v, screen, "edited");
+
         assert_eq!(red(&mut v), 60 * 50);
         assert!(green(&mut v) > short * 4);
         assert_eq!(transmits(&sent).len(), 3);
@@ -2405,6 +2426,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         let whole = std::fs::read(&png).unwrap();
         std::fs::write(&png, &whole[..whole.len() / 2]).unwrap();
         v.poll_files(&[], Instant::now());
+        arrive(&mut v);
         let sent = shows_the_page(&mut v, screen, "half written");
         assert_eq!(red(&mut v), 60 * 50);
         assert_eq!(transmits(&sent), []);
@@ -2437,6 +2459,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
             .save(dir.join("my pic.png"))
             .unwrap();
         let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        arrive(&mut v);
         let red = |p: &[u8]| p == [255, 0, 0, 255];
         assert_eq!(direct(&mut v).chunks(4).filter(|p| red(p)).count(), 1200);
         v.follow_link(1);
@@ -2507,6 +2530,69 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         std::fs::remove_file(&path).unwrap();
         v.poll_files(&[], at(7000));
         assert_eq!(v.poll_every(), POLL);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_image_holds_its_place_until_it_is_decoded() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "Before.\n\n![big](big.png)\n\nAfter.\n").unwrap();
+        image::RgbaImage::from_pixel(3000, 900, image::Rgba([255, 0, 0, 255]))
+            .save(dir.join("big.png"))
+            .unwrap();
+        let red = |v: &mut Viewer| {
+            let page = direct(v);
+            page.chunks(4).filter(|p| *p == [255, 0, 0, 255]).count()
+        };
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        v.images = ImageCache::new();
+        v.lay_out();
+        let (tops, height) = (v.layout.tops.clone(), v.layout.height);
+        assert_eq!(red(&mut v), 0);
+        arrive(&mut v);
+        assert_eq!((&v.layout.tops, v.layout.height), (&tops, height));
+        let all = red(&mut v);
+        assert!(all > 100_000, "{all}");
+
+        let screen = &mut Screen::default();
+        shows_the_page(&mut v, screen, "decoded");
+        v.resize(pane(80, 30));
+        settled(&mut v);
+        let (tops, height) = (v.layout.tops.clone(), v.layout.height);
+        assert!(red(&mut v) > all / 2);
+        shows_the_page(&mut v, screen, "narrower, stretched");
+        arrive(&mut v);
+        shows_the_page(&mut v, screen, "narrower, scaled");
+        assert_eq!((&v.layout.tops, v.layout.height), (&tops, height));
+
+        v.resize(pane(100, 30));
+        settled(&mut v);
+        assert!(!v.images.rasters.finish());
+        let back = shows_the_page(&mut v, screen, "a width seen before");
+        assert_eq!(uploads(&back, 1000), []);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_decoded_is_tried_once() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "![cut](cut.png)\n").unwrap();
+        let png = dir.join("cut.png");
+        image::RgbaImage::from_pixel(300, 200, image::Rgba([255, 0, 0, 255]))
+            .save(&png)
+            .unwrap();
+        let whole = std::fs::read(&png).unwrap();
+        std::fs::write(&png, &whole[..whole.len() - 40]).unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        arrive(&mut v);
+        assert!(v.layout.height < 200.0);
+        v.relayout();
+        assert!(!v.images.rasters.finish());
+        assert!(!v.images.stale());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
