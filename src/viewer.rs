@@ -297,6 +297,7 @@ impl Viewer {
 
     fn relayout(&mut self) {
         let anchor = self.layout.anchor(self.scroll);
+        self.fonts.recycle(std::mem::take(&mut self.layout));
         self.tiles.retire();
         self.reveal = None;
         let dir = self.dir();

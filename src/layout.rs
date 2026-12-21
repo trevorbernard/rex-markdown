@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +20,8 @@ use crate::theme::Theme;
 pub struct Fonts {
     pub fs: FontSystem,
     pub cache: SwashCache,
+    spare: HashMap<u64, Vec<Buffer>>,
+    reused: bool,
 }
 
 impl Fonts {
@@ -63,11 +66,44 @@ impl Fonts {
         Fonts {
             fs: FontSystem::new_with_locale_and_db(locale, db),
             cache: SwashCache::new(),
+            spare: HashMap::new(),
+            reused: false,
+        }
+    }
+
+    pub fn recycle(&mut self, old: Layout) {
+        let placed = old.items.into_iter().filter_map(|p| match p.item {
+            Item::Text { buf, .. } => Some(buf),
+            _ => None,
+        });
+        for text in placed.chain(old.scrollers.into_iter().map(|s| s.buf)) {
+            self.spare.entry(text.key).or_default().push(text.buf);
         }
     }
 
     pub fn trim(&mut self) {
-        self.fs.shape_run_cache.trim(1);
+        if !std::mem::take(&mut self.reused) {
+            self.fs.shape_run_cache.trim(1);
+        }
+    }
+}
+
+struct Shaped {
+    key: u64,
+    buf: Buffer,
+}
+
+impl Deref for Shaped {
+    type Target = Buffer;
+
+    fn deref(&self) -> &Buffer {
+        &self.buf
+    }
+}
+
+impl DerefMut for Shaped {
+    fn deref_mut(&mut self) -> &mut Buffer {
+        &mut self.buf
     }
 }
 
@@ -222,7 +258,7 @@ enum Item {
     Text {
         x: f32,
         y: f32,
-        buf: Buffer,
+        buf: Shaped,
         color: Rgb,
     },
     Rect {
@@ -316,7 +352,7 @@ pub struct Scroller {
     /// Top and thickness of the scrollbar track below the text.
     pub bar_y: f32,
     pub bar: f32,
-    buf: Buffer,
+    buf: Shaped,
     color: Rgb,
 }
 
@@ -417,6 +453,8 @@ const BREAKOUT: f32 = 1.45;
 
 struct Ctx<'a> {
     fs: &'a mut FontSystem,
+    spare: &'a mut HashMap<u64, Vec<Buffer>>,
+    reused: &'a mut bool,
     images: &'a mut ImageCache,
     dir: &'a Path,
     theme: Theme,
@@ -510,12 +548,8 @@ impl<'a> Ctx<'a> {
         st: TextStyle,
         w: Option<f32>,
         align: Option<Align>,
-    ) -> Buffer {
+    ) -> Shaped {
         let metrics = Metrics::new(st.size, (st.size * st.line).round());
-        let mut buf = Buffer::new(self.fs, metrics);
-        buf.set_size(w, None);
-        buf.set_wrap(Wrap::WordOrGlyph);
-        buf.set_tab_width(4);
         let family = if st.mono {
             Family::Monospace
         } else if st.heading {
@@ -577,13 +611,29 @@ impl<'a> Ctx<'a> {
                 pieces.push((s.text.as_str(), a));
             }
         }
+        let mut hasher = DefaultHasher::new();
+        (metrics.font_size.to_bits(), metrics.line_height.to_bits()).hash(&mut hasher);
+        align.map(|a| std::mem::discriminant(&a)).hash(&mut hasher);
+        defaults.hash(&mut hasher);
+        pieces.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(mut buf) = self.spare.get_mut(&key).and_then(Vec::pop) {
+            *self.reused = true;
+            buf.set_size(w, None);
+            buf.shape_until_scroll(self.fs, false);
+            return Shaped { key, buf };
+        }
+        let mut buf = Buffer::new(self.fs, metrics);
+        buf.set_size(w, None);
+        buf.set_wrap(Wrap::WordOrGlyph);
+        buf.set_tab_width(4);
         buf.set_rich_text(pieces, &defaults, Shaping::Advanced, align);
         buf.shape_until_scroll(self.fs, false);
-        buf
+        Shaped { key, buf }
     }
 
     /// Places a shaped buffer, adding inline-code backgrounds and link hit boxes.
-    fn place(&mut self, buf: Buffer, x: f32, y: f32, color: Rgb) -> f32 {
+    fn place(&mut self, buf: Shaped, x: f32, y: f32, color: Rgb) -> f32 {
         let h = buf_height(&buf);
         let pad = self.base * 0.18;
         let mut rects = Vec::new();
@@ -1136,7 +1186,7 @@ impl<'a> Ctx<'a> {
         if ncols == 0 {
             return y;
         }
-        let mut cells: Vec<Vec<Buffer>> = Vec::new();
+        let mut cells: Vec<Vec<Shaped>> = Vec::new();
         let mut natural = vec![0.0f32; ncols];
         for (r, row) in rows.iter().enumerate() {
             let mut st = self.body(fg);
@@ -1327,6 +1377,8 @@ fn measure<'a>(
     let avail = (width as f32 - 2.0 * margin).max(base * 8.0);
     let mut ctx = Ctx {
         fs: &mut fonts.fs,
+        spare: &mut fonts.spare,
+        reused: &mut fonts.reused,
         images,
         dir,
         theme,
@@ -1433,6 +1485,7 @@ pub fn layout(
         ctx.wide = None;
     }
     ctx.out.height = y + base * 2.0;
+    ctx.spare.clear();
     ctx.out
 }
 
@@ -1818,6 +1871,53 @@ mod tests {
         assert_eq!(wide.anchor(wide.tops[0] - 1.0), None);
         let short = at("One.\n\nTwo.", &mut fonts, 1500);
         assert_eq!(short.resolve(wide.anchor(wide.tops[6]).unwrap()), None);
+    }
+
+    #[test]
+    fn a_layout_from_recycled_buffers_matches_a_cold_one() {
+        let theme = crate::theme::Config::parse("").theme(None, None);
+        let full = |src: &str, fonts: &mut Fonts, width: u32| {
+            let doc = crate::doc::parse(src);
+            let dir = Path::new(".");
+            layout(&doc, fonts, &mut ImageCache::new(), dir, theme, width, 20.0)
+        };
+        let pixels = |layout: &Layout, fonts: &mut Fonts, width: u32| {
+            let mut page = Canvas::new(width, layout.height.ceil() as u32, 0, None);
+            layout.draw(fonts, &mut page);
+            let mut code = Canvas::new(4000, 200, 0, None);
+            layout.draw_scroller(0, fonts, &mut code, 0);
+            (page.data, code.data)
+        };
+        let src = format!(
+            "{}\n\n| a | b |\n|---|--:|\n| one two three four five | 22 |\n| same words | same words |\n\n```\n{}\nend\n```\n",
+            include_str!("../examples/sample.md"),
+            "wide ".repeat(400)
+        );
+        let edited = src.replacen("## Lists", "## Lists and more", 1) + "\nA closing line.\n";
+        let cases = [
+            (&src, 1400, &src, 700),
+            (&src, 700, &src, 1400),
+            (&src, 900, &src, 900),
+            (&src, 900, &edited, 900),
+            (&src, 1400, &edited, 700),
+        ];
+        for (old, from, new, to) in cases {
+            let mut fonts = Fonts::load(None, None, None);
+            let before = full(old, &mut fonts, from);
+            assert!(!fonts.reused);
+            fonts.recycle(before);
+            let warm = full(new, &mut fonts, to);
+            assert!(fonts.reused && fonts.spare.is_empty());
+            let mut fresh = Fonts::load(None, None, None);
+            let cold = full(new, &mut fresh, to);
+            assert!(!fresh.reused);
+            assert_eq!(warm.height, cold.height, "{from} to {to}");
+            assert_eq!(warm.tops, cold.tops, "{from} to {to}");
+            assert_eq!(warm.text_rows(None), cold.text_rows(None));
+            let (warm, cold) = (pixels(&warm, &mut fonts, to), pixels(&cold, &mut fresh, to));
+            assert!(warm == cold, "pixels differ, {from} to {to}");
+            assert!(warm.0.iter().any(|b| *b != 0) && warm.1.iter().any(|b| *b != 0));
+        }
     }
 
     #[test]
