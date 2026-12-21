@@ -900,7 +900,8 @@ impl Viewer {
             return;
         };
         if let Some(anchor) = url.strip_prefix('#') {
-            match self.layout.anchors.get(anchor).copied() {
+            let anchor = doc::percent_decoded(anchor);
+            match self.layout.anchors.get(&*anchor).copied() {
                 Some(y) => self.set_scroll(y - self.base()),
                 None => self.flash(format!("no heading #{anchor}")),
             }
@@ -916,7 +917,7 @@ impl Viewer {
         let (file, anchor) = url
             .split_once('#')
             .map_or((url.as_str(), None), |(f, a)| (f, Some(a)));
-        let path = self.dir().join(file);
+        let path = doc::local_path(&self.dir(), file);
         if rex::is_markdown(&path) && path.is_file() {
             let back = match &self.source {
                 Source::File { path, .. } => Some((path.clone(), self.scroll)),
@@ -924,7 +925,10 @@ impl Viewer {
             };
             if self.load(&path).is_ok() {
                 self.history.extend(back);
-                if let Some(y) = anchor.and_then(|a| self.layout.anchors.get(a).copied()) {
+                if let Some(y) = anchor
+                    .map(doc::percent_decoded)
+                    .and_then(|a| self.layout.anchors.get(&*a).copied())
+                {
                     self.set_scroll(y - self.base());
                 }
             }
@@ -2366,6 +2370,33 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         v.reload();
         vector(30);
         assert!(!v.images.stale());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn links_and_images_with_escapes_in_their_paths_are_found() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let src = "[a](my%20plan.md#caf%C3%A9) [b](#caf%C3%A9) [c](100%25.md) ![d](my%20pic.png)";
+        let rest = paragraphs(80).join("\n\n");
+        let page = format!("{src}\n\n{rest}\n\n# Café\n\n{rest}");
+        std::fs::write(&path, &page).unwrap();
+        std::fs::write(dir.join("my plan.md"), &page).unwrap();
+        std::fs::write(dir.join("100%25.md"), "Literal.").unwrap();
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([255, 0, 0, 255]))
+            .save(dir.join("my pic.png"))
+            .unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        let red = |p: &[u8]| p == [255, 0, 0, 255];
+        assert_eq!(direct(&mut v).chunks(4).filter(|p| red(p)).count(), 1200);
+        v.follow_link(1);
+        let at = v.scroll;
+        assert!(at > 0.0);
+        v.follow_link(0);
+        assert_eq!((v.name().as_str(), v.scroll), ("my plan.md", at));
+        v.follow_link(2);
+        assert_eq!(v.name(), "100%25.md");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

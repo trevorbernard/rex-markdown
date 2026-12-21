@@ -14,7 +14,7 @@ use image::RgbaImage;
 use pulldown_cmark::{Alignment, BlockQuoteKind, HeadingLevel};
 
 use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
-use crate::doc::{Block, Doc, Row, Span, SpanStyle, slug};
+use crate::doc::{Block, Doc, Row, Span, SpanStyle, local_path, slug};
 use crate::highlight::{self, Lang};
 use crate::theme::{Measure, Theme};
 
@@ -1428,7 +1428,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn image(&mut self, url: &str, alt: &str, x: f32, y: f32, w: f32) -> f32 {
-        let path = (!url.contains("://")).then(|| self.dir.join(url));
+        let path = (!url.contains("://")).then(|| local_path(self.dir, url));
         let found = match path {
             None => None,
             Some(path) if is_svg(&path) => {

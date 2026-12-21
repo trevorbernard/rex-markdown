@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
@@ -339,6 +342,37 @@ fn is_html_comment(s: &str) -> bool {
     s.starts_with("<!--") && s.ends_with("-->")
 }
 
+pub fn percent_decoded(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_or(Cow::Borrowed(s), Cow::Owned)
+}
+
+pub fn local_path(dir: &Path, url: &str) -> PathBuf {
+    let literal = dir.join(url);
+    match percent_decoded(url) {
+        Cow::Owned(decoded) if !literal.exists() => dir.join(decoded),
+        _ => literal,
+    }
+}
+
 /// GitHub-style heading anchor.
 pub fn slug(spans: &[Span]) -> String {
     let text: String = spans.iter().map(|s| s.text.as_str()).collect();
@@ -416,5 +450,20 @@ mod tests {
             panic!()
         };
         assert_eq!(slug(s), "hello-world-v2");
+    }
+
+    #[test]
+    fn percent_escapes_decode_and_anything_else_is_left_alone() {
+        for (url, want) in [
+            ("my%20plan.md", "my plan.md"),
+            ("caf%C3%A9.md", "café.md"),
+            ("a%2fb", "a/b"),
+            ("100%", "100%"),
+            ("50%zz%2", "50%zz%2"),
+            ("%é1", "%é1"),
+            ("bad%FF.md", "bad%FF.md"),
+        ] {
+            assert_eq!(percent_decoded(url), want);
+        }
     }
 }
