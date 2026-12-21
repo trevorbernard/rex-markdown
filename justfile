@@ -26,6 +26,11 @@ png file out="out.png":
 
 dev: fmt lint test
 
+package:
+    nix build
+
+check: dev package
+
 clean:
     cargo clean
     @rm -f result result-*

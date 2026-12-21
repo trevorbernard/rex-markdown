@@ -27,4 +27,4 @@ Markdown viewer: markdown → own layout → raster → kitty graphics. Rust, si
 
 ## Commands
 
-`nix develop -c just dev` (fmt, clippy -D warnings, nextest). `--png out.png FILE` renders without a terminal; use it to check visual changes.
+`nix develop -c just dev` (fmt, clippy -D warnings, nextest) while working; `nix develop -c just check` (that, then `nix build`) before pushing. The package build is the only thing that sees two kinds of breakage: a file a test or the build needs that `default.nix`'s source set leaves out, and tests that pass alone but not in one process (it runs plain `cargo test`, where the syntax grammars one test builds are there for the next, so a test that lays out twice must `highlight::build` its document's grammars first). `--png out.png FILE` renders without a terminal; use it to check visual changes.
