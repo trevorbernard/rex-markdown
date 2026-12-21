@@ -15,7 +15,7 @@ use crate::layout::{self, Changes, Fonts, ImageCache, Layout};
 use crate::outline::{self, Outline};
 use crate::reveal::Reveal;
 use crate::rex::{self, Control, Resume};
-use crate::term::{self, Key, Size, Tty};
+use crate::term::{self, Key, Replies, Size, Tty};
 use crate::theme::{Config, Theme};
 use crate::watch::Watch;
 
@@ -137,70 +137,17 @@ pub fn run(opts: Opts) -> io::Result<()> {
         .and_then(|(c, _)| c.read_target())
         .filter(|p| p.is_file())
         .or(opts.file.clone());
-    let (source, src) = read_source(file.as_deref())?;
+    let read = read_source(file.as_deref())?;
     // Highlighters build while the terminal answers its queries and fonts load.
-    let doc = doc::parse(&src);
+    let doc = doc::parse(&read.1);
     let warming = highlight::warm(highlight::missing(&doc));
     let mut tty = Tty::open()?;
     tty.wake_on_signals();
     let replies = tty.query();
     let config = Config::load();
-    let theme = config.theme(replies.fg, replies.bg);
     let size = tty.settled_size(replies.cell);
-    let fonts = config.fonts();
-    let baseline = diff::sources(&src, &doc);
-    let first_id = (std::process::id() & 0xffff) << 12 | 1;
-    let mut v = Viewer {
-        tty,
-        fonts,
-        images: ImageCache::new(),
-        theme,
-        cell_fallback: replies.cell,
-        size,
-        source,
-        src,
-        doc,
-        layout: Layout::empty(),
-        zoom: config.scale,
-        animate: config.animate,
-        reveal: None,
-        parts: HashMap::new(),
-        scroll: 0.0,
-        tiles: HashMap::new(),
-        hashes: HashMap::new(),
-        retired: HashMap::new(),
-        placed: HashSet::new(),
-        sc_images: HashMap::new(),
-        sc_placed: HashSet::new(),
-        sc_off: HashMap::new(),
-        stale: Vec::new(),
-        laid: (0, 0.0),
-        relayout_at: None,
-        status_row: 0,
-        next_id: first_id + 2,
-        history: Vec::new(),
-        focused: opts.follow.is_none(),
-        done_reported: false,
-        msg: None,
-        control,
-        resume: Resume::from_env(),
-        resume_at: None,
-        out: Vec::new(),
-        dirty: true,
-        outline: Outline::new(first_id, first_id + 1),
-        baseline,
-        changes: Changes::default(),
-        watch: Watch::new(),
-        warming,
-        term_colors: (replies.fg, replies.bg),
-        ask_colors: if replies.bg.is_none() {
-            let now = Instant::now();
-            COLOR_RETRIES.iter().map(|d| now + *d).rev().collect()
-        } else {
-            Vec::new()
-        },
-        config,
-    };
+    let mut v = Viewer::new(tty, size, replies, config, read, doc, control);
+    v.warming = warming;
     if let (Some((c, _)), Some(block)) = (&v.control, own_block()) {
         c.register(&block);
     }
@@ -225,6 +172,71 @@ pub fn run(opts: Opts) -> io::Result<()> {
 }
 
 impl Viewer {
+    fn new(
+        tty: Tty,
+        size: Size,
+        replies: Replies,
+        config: Config,
+        read: (Source, String),
+        doc: Doc,
+        control: Option<(Control, Option<SystemTime>)>,
+    ) -> Self {
+        let (source, src) = read;
+        let baseline = diff::sources(&src, &doc);
+        let first_id = (std::process::id() & 0xffff) << 12 | 1;
+        Viewer {
+            tty,
+            fonts: config.fonts(),
+            images: ImageCache::new(),
+            theme: config.theme(replies.fg, replies.bg),
+            cell_fallback: replies.cell,
+            size,
+            source,
+            src,
+            doc,
+            layout: Layout::empty(),
+            zoom: config.scale,
+            animate: config.animate,
+            reveal: None,
+            parts: HashMap::new(),
+            scroll: 0.0,
+            tiles: HashMap::new(),
+            hashes: HashMap::new(),
+            retired: HashMap::new(),
+            placed: HashSet::new(),
+            sc_images: HashMap::new(),
+            sc_placed: HashSet::new(),
+            sc_off: HashMap::new(),
+            stale: Vec::new(),
+            laid: (0, 0.0),
+            relayout_at: None,
+            status_row: 0,
+            next_id: first_id + 2,
+            history: Vec::new(),
+            focused: control.is_none(),
+            done_reported: false,
+            msg: None,
+            control,
+            resume: Resume::from_env(),
+            resume_at: None,
+            out: Vec::new(),
+            dirty: true,
+            outline: Outline::new(first_id, first_id + 1),
+            baseline,
+            changes: Changes::default(),
+            watch: Watch::new(),
+            warming: None,
+            term_colors: (replies.fg, replies.bg),
+            ask_colors: if replies.bg.is_none() {
+                let now = Instant::now();
+                COLOR_RETRIES.iter().map(|d| now + *d).rev().collect()
+            } else {
+                Vec::new()
+            },
+            config,
+        }
+    }
+
     fn area_h(&self) -> u32 {
         (self.size.rows as u32 - 1) * self.size.ch as u32
     }
@@ -305,11 +317,7 @@ impl Viewer {
     }
 
     fn relayout(&mut self) {
-        let frac = if self.max_scroll() > 0.0 {
-            self.scroll / self.max_scroll()
-        } else {
-            0.0
-        };
+        let anchor = self.layout.anchor(self.scroll);
         self.retire_tiles();
         self.reveal = None;
         let dir = self.dir();
@@ -324,14 +332,26 @@ impl Viewer {
             width,
             base,
         );
+        self.fonts.trim();
         self.layout
             .set_marks(&self.changes, self.theme.link, self.theme.alerts[4]);
         self.prune_scrollers();
         self.outline.generation += 1;
         self.outline.title = self.name();
         self.outline.sel = None;
-        self.scroll = (frac * self.max_scroll()).round();
+        self.scroll = anchor
+            .and_then(|a| self.layout.resolve(a))
+            .unwrap_or(self.scroll)
+            .clamp(0.0, self.max_scroll())
+            .round();
         self.dirty = true;
+    }
+
+    fn resize(&mut self, size: Size) {
+        self.size = size;
+        self.scroll = self.scroll.min(self.max_scroll());
+        self.dirty = true;
+        self.relayout_at = Some(Instant::now() + SETTLE);
     }
 
     /// After a resize: a page with a transparent background whose column
@@ -715,8 +735,8 @@ impl Viewer {
         self.warm();
         self.baseline = diff::sources(&self.src, &self.doc);
         self.changes = Changes::default();
-        self.scroll = 0.0;
         self.relayout();
+        self.scroll = 0.0;
         self.rewatch();
         self.announce();
         Ok(())
@@ -1191,9 +1211,7 @@ impl Viewer {
             // On a resize the old tiles are re-placed at once, shifted to stay centred;
             // once the size holds still, `resized` relayouts only if the geometry changed.
             if size != self.size {
-                self.size = size;
-                self.dirty = true;
-                self.relayout_at = Some(Instant::now() + SETTLE);
+                self.resize(size);
             }
             if self.relayout_at.is_some_and(|t| Instant::now() >= t) {
                 self.relayout_at = None;
@@ -1290,4 +1308,72 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
         .ok_or_else(|| io::Error::other("bad canvas"))?
         .save(out)
         .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(cols: u16, rows: u16) -> Size {
+        Size {
+            cols,
+            rows,
+            cw: 10,
+            ch: 20,
+        }
+    }
+
+    fn viewer(read: (Source, String), size: Size) -> Viewer {
+        let doc = doc::parse(&read.1);
+        let config = Config::parse("animate = false");
+        let replies = Replies::default();
+        let mut v = Viewer::new(Tty::null(), size, replies, config, read, doc, None);
+        v.relayout();
+        v
+    }
+
+    #[test]
+    fn a_taller_pane_cannot_scroll_past_the_end() {
+        let src = "A paragraph.\n\n".repeat(80);
+        let mut v = viewer((Source::Stdin, src), pane(100, 30));
+        v.set_scroll(f32::MAX);
+        let end = v.scroll;
+        assert!(end > 400.0);
+        v.resize(pane(100, 50));
+        assert_eq!(v.scroll, end - 20.0 * 20.0);
+        v.resize(pane(100, 30));
+        assert_eq!(v.scroll, end - 20.0 * 20.0);
+    }
+
+    #[test]
+    fn reflow_keeps_the_same_block_at_the_top() {
+        let prose = format!("{}\n\n", "word ".repeat(120)).repeat(20);
+        let code = "```\ncode\n```\n\n".repeat(60);
+        let mut v = viewer((Source::Stdin, prose + &code), pane(240, 40));
+        let span = |v: &Viewer| v.layout.block_top(30).unwrap()..v.layout.block_top(31).unwrap();
+        let before = span(&v);
+        v.set_scroll((before.start + before.end) / 2.0);
+        assert!(v.key(Key::Char('w')));
+        let after = span(&v);
+        assert!(after.start > before.start * 1.5, "{before:?} -> {after:?}");
+        assert!(after.contains(&v.scroll), "{} not in {after:?}", v.scroll);
+    }
+
+    #[test]
+    fn an_edit_further_down_leaves_the_page_where_it_was() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let mut paras: Vec<String> = (0..60).map(|i| format!("Paragraph {i}.")).collect();
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        v.set_scroll(v.layout.block_top(20).unwrap() + 3.0);
+        let (at, height) = (v.scroll, v.layout.height);
+        paras[23] = "A much longer paragraph. ".repeat(40);
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        v.reload();
+        assert!(v.layout.height > height + 40.0);
+        assert_eq!(v.scroll, at);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

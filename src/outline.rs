@@ -3,7 +3,7 @@
 
 use cosmic_text::Weight;
 
-use crate::canvas::{Canvas, Rgb, Rgba};
+use crate::canvas::{Canvas, Rgb, Rgba, solid_core};
 use crate::kitty;
 use crate::layout::{self, Fonts, Heading};
 use crate::theme::Theme;
@@ -370,18 +370,20 @@ impl Outline {
             let mut c = Canvas::new(cw as u32, ch as u32, 0, None);
             let dark = crate::canvas::luma(theme.page) < 0.5;
             let shadow = if dark { 0.05 } else { 0.025 };
+            let core = solid_core(m + 1.0, m + 1.0, w - 2.0, h - 2.0, r - 1.0);
             for i in (1..=m as i32).rev() {
                 let s = i as f32;
-                c.round_rect(
+                c.round_rect_around(
                     m - s,
                     m - s + s * 0.4,
                     w + 2.0 * s,
                     h + 2.0 * s,
                     r + s,
                     [0, 0, 0, (shadow * 255.0) as u8],
+                    core,
                 );
             }
-            c.round_rect(m, m, w, h, r, rgba(theme.fg, 0.12));
+            c.round_rect_around(m, m, w, h, r, rgba(theme.fg, 0.12), core);
             c.round_rect(
                 m + 1.0,
                 m + 1.0,

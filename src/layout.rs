@@ -65,12 +65,16 @@ impl Fonts {
             cache: SwashCache::new(),
         }
     }
+
+    pub fn trim(&mut self) {
+        self.fs.shape_run_cache.trim(1);
+    }
 }
 
 /// Decoded images by path; `None` for one that failed to load.
 #[derive(Default)]
 pub struct ImageCache {
-    raster: HashMap<PathBuf, Option<Arc<RgbaImage>>>,
+    raster: HashMap<PathBuf, Option<Raster>>,
     svg: HashMap<PathBuf, Option<Svg>>,
     /// The viewer's fonts, for SVG text; copied when the first SVG loads.
     fonts: Option<Arc<SvgFonts>>,
@@ -121,6 +125,38 @@ fn svg_fonts(db: &fontdb::Database) -> SvgFonts {
     out.set_serif_family(db.family_name(&fontdb::Family::Serif));
     out.set_monospace_family(db.family_name(&fontdb::Family::Monospace));
     out
+}
+
+fn downscale(img: &RgbaImage, w: u32) -> Arc<RgbaImage> {
+    let w = w.max(1);
+    let h = (img.height() as f32 * w as f32 / img.width() as f32)
+        .round()
+        .max(1.0) as u32;
+    let filter = image::imageops::FilterType::Triangle;
+    Arc::new(image::imageops::resize(img, w, h, filter))
+}
+
+struct Raster {
+    full: Arc<RgbaImage>,
+    fitted: Option<Arc<RgbaImage>>,
+}
+
+impl Raster {
+    fn load(path: &Path) -> Option<Self> {
+        let full = Arc::new(image::open(path).ok()?.to_rgba8());
+        Some(Raster { full, fitted: None })
+    }
+
+    fn fit(&mut self, max_w: f32) -> Arc<RgbaImage> {
+        if self.full.width() as f32 <= max_w {
+            return self.full.clone();
+        }
+        let w = max_w as u32;
+        match &self.fitted {
+            Some(img) if img.width() == w => img.clone(),
+            _ => self.fitted.insert(downscale(&self.full, w)).clone(),
+        }
+    }
 }
 
 /// A parsed SVG and its last rasterization, kept while the size holds.
@@ -228,6 +264,7 @@ pub struct Heading {
 
 /// One laid-out line of text: its box, its text, and where each glyph
 /// (by byte offset into `text`) starts.
+#[derive(Debug, PartialEq)]
 pub struct TextRow {
     pub top: f32,
     pub bottom: f32,
@@ -290,6 +327,12 @@ pub struct Changes {
     pub changed: Vec<usize>,
     /// Blocks were removed just before these indices (`len` means at the end).
     pub deleted: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    block: usize,
+    frac: f32,
 }
 
 pub struct Hit {
@@ -1185,8 +1228,9 @@ impl<'a> Ctx<'a> {
                 .images
                 .raster
                 .entry(path.clone())
-                .or_insert_with(|| image::open(&path).ok().map(|i| Arc::new(i.to_rgba8())))
-                .clone(),
+                .or_insert_with(|| Raster::load(&path))
+                .as_mut()
+                .map(|raster| raster.fit(w)),
         };
         let Some(img) = img else {
             let mut st = self.body(self.theme.muted);
@@ -1198,15 +1242,7 @@ impl<'a> Ctx<'a> {
             return y + self.text(&[span], x, y, w, st);
         };
         let img = if img.width() as f32 > w {
-            let nh = (img.height() as f32 * w / img.width() as f32)
-                .round()
-                .max(1.0) as u32;
-            Arc::new(image::imageops::resize(
-                &*img,
-                w as u32,
-                nh,
-                image::imageops::FilterType::Triangle,
-            ))
+            downscale(&img, w as u32)
         } else {
             img
         };
@@ -1566,6 +1602,27 @@ impl Layout {
         rows
     }
 
+    fn span(&self, i: usize) -> Option<(f32, f32)> {
+        let top = *self.tops.get(i)?;
+        Some((top, self.tops.get(i + 1).copied().unwrap_or(self.height)))
+    }
+
+    pub fn anchor(&self, y: f32) -> Option<Anchor> {
+        let block = self.tops.partition_point(|top| *top <= y).checked_sub(1)?;
+        let (top, end) = self.span(block)?;
+        let frac = if end > top {
+            ((y - top) / (end - top)).min(1.0)
+        } else {
+            0.0
+        };
+        Some(Anchor { block, frac })
+    }
+
+    pub fn resolve(&self, anchor: Anchor) -> Option<f32> {
+        let (top, end) = self.span(anchor.block)?;
+        Some(top + anchor.frac * (end - top))
+    }
+
     /// Top of top-level block `i`.
     pub fn block_top(&self, i: usize) -> Option<f32> {
         self.extents.get(i).map(|e| e.0)
@@ -1668,6 +1725,69 @@ mod tests {
         assert!(wide[0].0 < 1200 && wide[0].1 == (wide[0].0 as f32 / 100.0).round() as u32);
         assert_eq!(sizes("![a](broken.svg)", 16.0), []);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fitted_image_is_scaled_once_per_width() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        RgbaImage::from_pixel(800, 200, image::Rgba([1, 2, 3, 255]))
+            .save(dir.join("wide.png"))
+            .unwrap();
+        let mut fonts = Fonts::load(None, None, None);
+        let mut images = ImageCache::new();
+        let mut drawn = |width: u32| -> Arc<RgbaImage> {
+            let theme = crate::theme::Config::parse("width = fixed").theme(None, None);
+            let doc = crate::doc::parse("![a](wide.png)");
+            let l = layout(&doc, &mut fonts, &mut images, &dir, theme, width, 20.0);
+            let img = l.items.iter().find_map(|(_, _, i)| match i {
+                Item::Image { img, .. } => Some(img.clone()),
+                _ => None,
+            });
+            img.unwrap()
+        };
+        let first = drawn(600);
+        assert_eq!(first.dimensions(), (540, 135));
+        assert!(Arc::ptr_eq(&first, &drawn(600)));
+        assert_eq!(drawn(400).dimensions(), (360, 90));
+        assert_eq!(drawn(600).dimensions(), (540, 135));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn anchor_names_a_block_not_a_pixel() {
+        let mut fonts = Fonts::load(None, None, None);
+        let src = format!("{}\n\n", "word ".repeat(120)).repeat(8);
+        let wide = at(&src, &mut fonts, 1500);
+        let narrow = at(&src, &mut fonts, 500);
+        let mid = |l: &Layout, i: usize| (l.tops[i] + l.tops[i + 1]) / 2.0;
+        assert!(mid(&narrow, 5) > mid(&wide, 5) * 1.2);
+        let anchor = wide.anchor(mid(&wide, 5)).unwrap();
+        assert!((narrow.resolve(anchor).unwrap() - mid(&narrow, 5)).abs() < 0.01);
+
+        let longer = at(&format!("{src}More.\n\nAnd more.\n"), &mut fonts, 1500);
+        assert!(longer.height > wide.height);
+        let y = wide.tops[3] + 7.0;
+        let kept = longer.resolve(wide.anchor(y).unwrap()).unwrap();
+        assert!((kept - y).abs() < 0.01, "{kept} != {y}");
+
+        assert_eq!(wide.anchor(wide.tops[0] - 1.0), None);
+        let short = at("One.\n\nTwo.", &mut fonts, 1500);
+        assert_eq!(short.resolve(wide.anchor(wide.tops[6]).unwrap()), None);
+    }
+
+    #[test]
+    fn cached_shaping_lays_out_like_cold_shaping() {
+        let src = "# Title\n\nSome *styled* text with `code` and a [link](x).\n\n\
+                   **Some styled text**\n\n| a | b |\n|---|--:|\n| 1 | 22 |\n";
+        let mut warm = Fonts::load(None, None, None);
+        for width in [1200, 500] {
+            at(src, &mut warm, width);
+            warm.trim();
+        }
+        let cold = at(src, &mut Fonts::load(None, None, None), 800).text_rows(None);
+        assert!(cold.len() >= 6, "{} rows", cold.len());
+        assert_eq!(at(src, &mut warm, 800).text_rows(None), cold);
     }
 
     #[test]

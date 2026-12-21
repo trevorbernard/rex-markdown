@@ -66,7 +66,22 @@ impl Canvas {
 
     /// Anti-aliased rounded rectangle, clipped to the strip.
     pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgba) {
-        self.shape(x, y, w, h, |px, py| rr_cov(px, py, x, y, w, h, r), c);
+        self.shape(x, y, w, h, None, |px, py| rr_cov(px, py, x, y, w, h, r), c);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect_around(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        c: Rgba,
+        hole: Hole,
+    ) {
+        let cov = |px, py| rr_cov(px, py, x, y, w, h, r);
+        self.shape(x, y, w, h, Some(hole), cov, c);
     }
 
     /// Outline of a rounded square of side `s`, `t` pixels thick, drawn inside its bounds.
@@ -75,16 +90,32 @@ impl Canvas {
         let cov = |px, py| {
             rr_cov(px, py, x, y, s, s, r) * (1.0 - rr_cov(px, py, x + i, y + i, is, is, ir))
         };
-        self.shape(x, y, s, s, cov, c);
+        self.shape(x, y, s, s, None, cov, c);
     }
 
-    fn shape(&mut self, x: f32, y: f32, w: f32, h: f32, cov: impl Fn(f32, f32) -> f32, c: Rgba) {
+    #[allow(clippy::too_many_arguments)]
+    fn shape(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hole: Option<Hole>,
+        cov: impl Fn(f32, f32) -> f32,
+        c: Rgba,
+    ) {
         let y_lo = (y.floor() as i32).max(self.y0);
         let y_hi = ((y + h).ceil() as i32).min(self.y0 + self.h);
         let x_lo = (x.floor() as i32).max(0);
         let x_hi = ((x + w).ceil() as i32).min(self.w);
         for py in y_lo..y_hi {
-            for px in x_lo..x_hi {
+            let (left, right) = match hole {
+                Some(o) if (o.y0..o.y1).contains(&py) && o.x0 < o.x1 => {
+                    (o.x0.clamp(x_lo, x_hi), o.x1.clamp(x_lo, x_hi))
+                }
+                _ => (x_hi, x_hi),
+            };
+            for px in (x_lo..left).chain(right..x_hi) {
                 self.cover(px, py, c, cov(px as f32 + 0.5, py as f32 + 0.5));
             }
         }
@@ -102,7 +133,7 @@ impl Canvas {
             let (ex, ey) = (cx - (x0 + s * dx), cy - (y0 + s * dy));
             edge(half - (ex * ex + ey * ey).sqrt())
         };
-        self.shape(bx, by, bw, bh, cov, c);
+        self.shape(bx, by, bw, bh, None, cov, c);
     }
 
     /// Draws a straight RGBA image with its top-left at (x, y).
@@ -116,6 +147,24 @@ impl Canvas {
                 self.blend(x + ix, py, [p[0], p[1], p[2]], p[3]);
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hole {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+pub fn solid_core(x: f32, y: f32, w: f32, h: f32, r: f32) -> Hole {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    Hole {
+        x0: x.ceil() as i32,
+        y0: (y + r).ceil() as i32,
+        x1: (x + w).floor() as i32,
+        y1: (y + h - r).floor() as i32,
     }
 }
 
@@ -178,6 +227,32 @@ mod tests {
         c.blend(0, 0, [200, 100, 50], 64);
         assert_eq!(&c.data[..3], &[200, 100, 50]);
         assert!(c.data[3] > 64 && c.data[3] < 128);
+    }
+
+    #[test]
+    fn layers_around_a_solid_core_composite_the_same() {
+        let (m, w, h, r) = (6.0, 40.0, 50.0, 5.0);
+        let fill = |c: &mut Canvas| {
+            c.round_rect(m + 1.0, m + 1.0, w - 2.0, h - 2.0, r - 1.0, [9, 8, 7, 255])
+        };
+        let core = solid_core(m + 1.0, m + 1.0, w - 2.0, h - 2.0, r - 1.0);
+        let layer = |s: f32| (m - s, m - s + s * 0.4, w + 2.0 * s, h + 2.0 * s, r + s);
+        let mut whole = Canvas::new(52, 62, 0, None);
+        let mut around = Canvas::new(52, 62, 0, None);
+        for s in (1..=6).rev().map(|i| i as f32) {
+            let (x, y, w, h, r) = layer(s);
+            whole.round_rect(x, y, w, h, r, [0, 0, 0, 12]);
+            around.round_rect_around(x, y, w, h, r, [0, 0, 0, 12], core);
+        }
+        whole.round_rect(m, m, w, h, r, [200, 200, 200, 30]);
+        around.round_rect_around(m, m, w, h, r, [200, 200, 200, 30], core);
+        let untouched = around.data.chunks(4).filter(|p| p[3] == 0).count();
+        assert!(untouched > 38 * 38, "{untouched} pixels skipped");
+        assert_eq!(around.data[(31 * 52 + 26) * 4 + 3], 0);
+        assert_ne!(whole.data[(31 * 52 + 26) * 4 + 3], 0);
+        fill(&mut whole);
+        fill(&mut around);
+        assert!(whole.data == around.data);
     }
 
     #[test]

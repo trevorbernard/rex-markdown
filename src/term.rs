@@ -21,7 +21,7 @@ pub fn terminated() -> bool {
 
 pub struct Tty {
     pub file: File,
-    saved: Termios,
+    saved: Option<Termios>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,7 +60,19 @@ impl Tty {
         let mut raw = saved.clone();
         raw.make_raw();
         termios::tcsetattr(&file, OptionalActions::Flush, &raw)?;
-        Ok(Tty { file, saved })
+        Ok(Tty {
+            file,
+            saved: Some(saved),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn null() -> Self {
+        let file = OpenOptions::new().read(true).write(true).open("/dev/null");
+        Tty {
+            file: file.expect("/dev/null opens"),
+            saved: None,
+        }
     }
 
     /// Cell size comes from the pixel fields of TIOCGWINSZ, else `fallback`
@@ -187,7 +199,9 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        let _ = termios::tcsetattr(&self.file, OptionalActions::Flush, &self.saved);
+        if let Some(saved) = &self.saved {
+            let _ = termios::tcsetattr(&self.file, OptionalActions::Flush, saved);
+        }
     }
 }
 
