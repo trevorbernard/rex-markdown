@@ -19,7 +19,7 @@ pub struct Canvas {
 impl Canvas {
     pub fn new(w: u32, h: u32, y0: i32, bg: Option<Rgb>) -> Self {
         let px = bg.map_or([0; 4], opaque);
-        let data = px.repeat((w * h) as usize);
+        let data = px.repeat(w as usize * h as usize);
         Canvas {
             w: w as i32,
             h: h as i32,

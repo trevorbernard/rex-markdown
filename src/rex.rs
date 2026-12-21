@@ -25,7 +25,17 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-pub fn status(out: &mut Vec<u8>, state: &str, msg: &str) {
+#[derive(Clone, Copy)]
+pub enum Status {
+    Idle,
+    Done,
+}
+
+pub fn status(out: &mut Vec<u8>, state: Status, msg: &str) {
+    let state = match state {
+        Status::Idle => "idle",
+        Status::Done => "done",
+    };
     let _ = write!(
         out,
         "\x1b]7501;state={state}:app={APP}:msg={}\x1b\\",
@@ -94,7 +104,9 @@ pub fn open_url(url: &str) -> io::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
+            .map(|mut child| {
+                std::thread::spawn(move || child.wait());
+            })
     };
     if std::env::var_os("REX_BLOCK").is_some() {
         spawn("rex", &["open", url])

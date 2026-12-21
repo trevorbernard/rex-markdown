@@ -101,7 +101,7 @@ impl Lang {
         Lang::Lua,
     ];
 
-    fn from_tag(tag: &str) -> Option<Lang> {
+    pub fn from_tag(tag: &str) -> Option<Lang> {
         Some(match tag {
             "rust" | "rs" => Lang::Rust,
             "bash" | "sh" | "shell" | "zsh" => Lang::Bash,
@@ -146,13 +146,7 @@ fn languages(doc: &Doc) -> Vec<Lang> {
     fn walk<'a>(blocks: impl IntoIterator<Item = &'a Block>, out: &mut Vec<Lang>) {
         for b in blocks {
             match b {
-                Block::Code(Some(tag), _) => {
-                    if let Some(l) = Lang::from_tag(tag)
-                        && !out.contains(&l)
-                    {
-                        out.push(l);
-                    }
-                }
+                Block::Code(Some(l), _) if !out.contains(l) => out.push(*l),
                 Block::Quote(_, inner) => walk(inner, out),
                 Block::List(_, items) => {
                     for item in items {
@@ -286,10 +280,9 @@ thread_local! {
 /// Results kept before the cache is dropped and rebuilt.
 const CACHE_MAX: usize = 512;
 
-/// Highlights `code` from a block tagged `tag`; None for unknown languages,
-/// ones not built yet, or code the grammar can't take.
-pub fn highlight(tag: &str, code: &str) -> Option<Ranges> {
-    let lang = Lang::from_tag(tag)?;
+/// Highlights `code`; None for languages not built yet, or code the grammar
+/// can't take.
+pub fn highlight(lang: Lang, code: &str) -> Option<Ranges> {
     let mut hasher = DefaultHasher::new();
     (lang, code).hash(&mut hasher);
     let key = hasher.finish();
@@ -331,7 +324,7 @@ mod tests {
 
     fn names(tag: &str, code: &str) -> Vec<(String, &'static str)> {
         build(&Lang::ALL);
-        highlight(tag, code)
+        highlight(Lang::from_tag(tag).unwrap(), code)
             .unwrap()
             .into_iter()
             .map(|(r, i)| (code[r].to_string(), NAMES[i]))
@@ -357,7 +350,7 @@ mod tests {
             let got = names(tag, code);
             assert!(got.iter().any(|(t, _)| t == word), "{tag}: {got:?}");
         }
-        assert!(highlight("cobol", "x").is_none());
+        assert_eq!(Lang::from_tag("cobol"), None);
     }
 
     #[test]
@@ -369,7 +362,7 @@ mod tests {
         let mut ready = warm(langs).unwrap();
         ready.read_exact(&mut [0]).unwrap();
         assert!(missing(&doc).is_empty());
-        assert!(highlight("toml", "a = 1").is_some());
+        assert!(highlight(Lang::Toml, "a = 1").is_some());
     }
 
     #[test]

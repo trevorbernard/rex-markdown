@@ -54,7 +54,7 @@ impl From<[Rgb; 5]> for Alerts {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     /// None draws nothing behind the text, so the terminal shows through.
     pub bg: Option<Rgb>,
@@ -73,10 +73,7 @@ pub struct Theme {
     pub syntax: Syntax,
     /// Above 1 tightens line spacing and gaps; below 1 loosens them.
     pub density: f32,
-    /// Text column width in average characters, unless `full`.
-    pub chars: f32,
-    /// The text column fills the pane.
-    pub full: bool,
+    pub measure: Measure,
     /// Weight of H1–H3 (100–900); H4–H6 are never lighter than semibold.
     pub heading_weight: u16,
 }
@@ -118,6 +115,27 @@ const CLAUDE_TYPE: Typography = Typography {
 const fn hex(v: u32) -> Rgb {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
+
+const MACCHIATO: Palette = Palette {
+    name: "catppuccin-macchiato",
+    typography: None,
+    opaque: false,
+    terminal_text: false,
+    inline_code: None,
+    extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
+    base: hex(0x24273a),
+    text: hex(0xcad3f5),
+    muted: hex(0x939ab7),
+    link: hex(0x8aadf4),
+    code: hex(0xf5a97f),
+    alerts: [
+        hex(0x8aadf4),
+        hex(0xa6da95),
+        hex(0xc6a0f6),
+        hex(0xeed49f),
+        hex(0xed8796),
+    ],
+};
 
 /// Catppuccin flavours: base, text, overlay2, blue, peach; alerts are blue,
 /// green, mauve, yellow, red.
@@ -162,26 +180,7 @@ const PALETTES: [Palette; 6] = [
             hex(0xe78284),
         ],
     },
-    Palette {
-        name: "catppuccin-macchiato",
-        typography: None,
-        opaque: false,
-        terminal_text: false,
-        inline_code: None,
-        extra: [hex(0x91d7e3), hex(0xb7bdf8), hex(0xf5bde6)],
-        base: hex(0x24273a),
-        text: hex(0xcad3f5),
-        muted: hex(0x939ab7),
-        link: hex(0x8aadf4),
-        code: hex(0xf5a97f),
-        alerts: [
-            hex(0x8aadf4),
-            hex(0xa6da95),
-            hex(0xc6a0f6),
-            hex(0xeed49f),
-            hex(0xed8796),
-        ],
-    },
+    MACCHIATO,
     Palette {
         name: "catppuccin-mocha",
         typography: None,
@@ -250,24 +249,111 @@ const PALETTES: [Palette; 6] = [
     },
 ];
 
-const DEFAULT_THEME: &str = "catppuccin-macchiato";
+#[derive(Clone, Copy)]
+enum Scheme {
+    Terminal,
+    Named(&'static Palette),
+}
 
-/// `terminal` is None; unknown names fall back to the default.
-fn palette(name: &str) -> Option<&'static Palette> {
-    let name = name
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', ' '], "-")
-        .replace('é', "e");
-    if name == "terminal" {
-        return None;
-    }
-    let find = |n: &str| {
+impl Scheme {
+    fn parse(name: &str) -> Option<Self> {
+        let name = name
+            .to_ascii_lowercase()
+            .replace(['_', ' '], "-")
+            .replace('é', "e");
+        if name == "terminal" {
+            return Some(Scheme::Terminal);
+        }
         PALETTES
             .iter()
-            .find(|p| p.name == n || p.name.strip_prefix("catppuccin-") == Some(n))
-    };
-    find(&name).or_else(|| find(DEFAULT_THEME))
+            .find(|p| p.name == name || p.name.strip_prefix("catppuccin-") == Some(&name))
+            .map(Scheme::Named)
+    }
+
+    fn palette(self) -> Option<&'static Palette> {
+        match self {
+            Scheme::Terminal => None,
+            Scheme::Named(palette) => Some(palette),
+        }
+    }
+}
+
+impl Default for Scheme {
+    fn default() -> Self {
+        Scheme::Named(&MACCHIATO)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Background {
+    Transparent,
+    Theme,
+    Terminal,
+    Color(Rgb),
+}
+
+impl Background {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "transparent" | "none" => Some(Background::Transparent),
+            "theme" => Some(Background::Theme),
+            "terminal" => Some(Background::Terminal),
+            _ => rgb(s).map(Background::Color),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Measure {
+    Full,
+    Chars(f32),
+}
+
+impl Measure {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "full" => Some(Measure::Full),
+            "fixed" => Some(Measure::Chars(DEFAULT_CHARS)),
+            _ => within(s, 30.0, 200.0).map(Measure::Chars),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom(f32);
+
+impl Zoom {
+    pub const ONE: Zoom = Zoom(1.0);
+    const MIN: f32 = 0.4;
+    const MAX: f32 = 4.0;
+
+    fn parse(s: &str) -> Option<Self> {
+        within(s, Self::MIN, Self::MAX).map(Zoom)
+    }
+
+    pub fn factor(self) -> f32 {
+        self.0
+    }
+
+    pub fn larger(self) -> Self {
+        Zoom((self.0 * 1.1).min(Self::MAX))
+    }
+
+    pub fn smaller(self) -> Self {
+        Zoom((self.0 / 1.1).max(Self::MIN))
+    }
+}
+
+#[derive(Default)]
+struct Overrides {
+    foreground: Option<Rgb>,
+    heading: Option<Rgb>,
+    muted: Option<Rgb>,
+    link: Option<Rgb>,
+    code: Option<Rgb>,
+    code_background: Option<Rgba>,
+    rule: Option<Rgba>,
+    quote: Option<Rgba>,
 }
 
 pub struct Config {
@@ -275,14 +361,16 @@ pub struct Config {
     pub mono_font: Option<String>,
     pub heading_font: Option<String>,
     pub heading_weight: u16,
-    pub scale: f32,
+    pub scale: Zoom,
     pub density: f32,
-    /// `width = full | fixed | N` (characters); full by default.
-    pub chars: f32,
     /// Edited text types itself in after a reload (`animate = false` turns it off).
     pub animate: bool,
-    pub full: bool,
-    values: Vec<(String, String)>,
+    pub ignored: Vec<String>,
+    measure: Measure,
+    fixed_chars: f32,
+    scheme: Scheme,
+    background: Option<Background>,
+    colors: Overrides,
 }
 
 /// Body measure, in average characters per line.
@@ -315,12 +403,35 @@ pub fn parse_color(s: &str) -> Option<Rgba> {
             .collect::<Option<_>>()?,
         _ => return None,
     };
-    Some([
-        digits[0],
-        digits[1],
-        digits[2],
-        *digits.get(3).unwrap_or(&255),
-    ])
+    let [r, g, b, ref alpha @ ..] = digits[..] else {
+        return None;
+    };
+    Some([r, g, b, alpha.first().copied().unwrap_or(255)])
+}
+
+fn rgb(s: &str) -> Option<Rgb> {
+    parse_color(s).map(|[r, g, b, _]| [r, g, b])
+}
+
+fn within(s: &str, min: f32, max: f32) -> Option<f32> {
+    let n: f32 = s.parse().ok()?;
+    (n.is_finite() && n > 0.0).then(|| n.clamp(min, max))
+}
+
+fn switch(s: &str) -> Option<bool> {
+    match s {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn set<T>(slot: &mut Option<T>, value: Option<T>) -> bool {
+    let valid = value.is_some();
+    if valid {
+        *slot = value;
+    }
+    valid
 }
 
 /// A font weight: a CSS name or a number from 100 to 900.
@@ -374,94 +485,102 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Self {
-        let values: Vec<(String, String)> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| {
-                let v = v.trim();
-                let v = v.split(" #").next().unwrap_or(v);
-                (k.trim().replace('-', "_"), v.trim().to_string())
-            })
-            .collect();
-        let get = |k: &str| {
-            values
-                .iter()
-                .rev()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
-        };
-        let typo = get("theme")
-            .as_deref()
-            .and_then(palette)
-            .and_then(|p| p.typography.as_ref());
+        let (mut font, mut mono_font, mut heading_font) = (None, None, None);
+        let (mut heading_weight, mut scale, mut density) = (None, None, None);
+        let (mut animate, mut measure, mut scheme) = (None, None, None);
+        let mut background = None;
+        let mut colors = Overrides::default();
+        let mut ignored = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once('=').unwrap_or((line, ""));
+            let value = value.trim();
+            let value = value.split(" #").next().unwrap_or(value).trim();
+            let family = || Some(value.to_string());
+            let valid = match key.trim().replace('-', "_").as_str() {
+                "theme" => set(&mut scheme, Scheme::parse(value)),
+                "background" => set(&mut background, Background::parse(value)),
+                "foreground" => set(&mut colors.foreground, rgb(value)),
+                "heading" => set(&mut colors.heading, rgb(value)),
+                "muted" => set(&mut colors.muted, rgb(value)),
+                "link" => set(&mut colors.link, rgb(value)),
+                "code" => set(&mut colors.code, rgb(value)),
+                "code_background" => set(&mut colors.code_background, parse_color(value)),
+                "rule" => set(&mut colors.rule, parse_color(value)),
+                "quote" => set(&mut colors.quote, parse_color(value)),
+                "font" => set(&mut font, family()),
+                "mono_font" => set(&mut mono_font, family()),
+                "heading_font" => set(&mut heading_font, family()),
+                "heading_weight" => set(&mut heading_weight, weight(value)),
+                "scale" => set(&mut scale, Zoom::parse(value)),
+                "density" => set(&mut density, within(value, 0.5, 2.0)),
+                "width" => set(&mut measure, Measure::parse(value)),
+                "animate" => set(&mut animate, switch(value)),
+                _ => false,
+            };
+            if !valid {
+                ignored.push(format!("config line {} ignored: {line}", i + 1));
+            }
+        }
+        let scheme = scheme.unwrap_or_default();
+        let typo = scheme.palette().and_then(|p| p.typography.as_ref());
+        let named = |family: &String| !family.is_empty();
+        let measure = measure.unwrap_or(Measure::Full);
         Config {
-            font: get("font").filter(|s| !s.is_empty()),
-            mono_font: get("mono_font").filter(|s| !s.is_empty()),
-            heading_font: get("heading_font")
+            font: font.filter(named),
+            mono_font: mono_font.filter(named),
+            heading_font: heading_font
                 .or(typo.map(|t| t.heading_font.to_string()))
-                .filter(|s| !s.is_empty()),
-            heading_weight: get("heading_weight")
-                .and_then(|w| weight(&w))
+                .filter(named),
+            heading_weight: heading_weight
                 .or(typo.map(|t| t.heading_weight))
                 .unwrap_or(600),
-            scale: get("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0),
-            density: get("density")
-                .and_then(|s| s.parse::<f32>().ok())
-                .filter(|d| d.is_finite())
-                .map_or(typo.map_or(1.0, |t| t.density), |d| d.clamp(0.5, 2.0)),
-            animate: !matches!(
-                get("animate").as_deref(),
-                Some("false" | "off" | "no" | "0")
-            ),
-            chars: get("width")
-                .and_then(|s| s.parse::<f32>().ok())
-                .filter(|n| n.is_finite())
-                .map_or(DEFAULT_CHARS, |n| n.clamp(30.0, 200.0)),
-            full: get("width").is_none_or(|w| w != "fixed" && w.parse::<f32>().is_err()),
-            values,
+            scale: scale.unwrap_or(Zoom::ONE),
+            density: density.or(typo.map(|t| t.density)).unwrap_or(1.0),
+            animate: animate.unwrap_or(true),
+            ignored,
+            measure,
+            fixed_chars: match measure {
+                Measure::Full => DEFAULT_CHARS,
+                Measure::Chars(n) => n,
+            },
+            scheme,
+            background,
+            colors,
         }
     }
 
-    fn color(&self, key: &str) -> Option<Rgba> {
-        parse_color(self.value(key)?)
-    }
-
-    fn rgb(&self, key: &str) -> Option<Rgb> {
-        self.color(key).map(|c| [c[0], c[1], c[2]])
-    }
-
-    fn value(&self, key: &str) -> Option<&str> {
-        let v = self.values.iter().rev().find(|(k, _)| k == key)?;
-        Some(v.1.as_str())
+    pub fn toggle_width(&mut self) -> Measure {
+        self.measure = match self.measure {
+            Measure::Full => Measure::Chars(self.fixed_chars),
+            Measure::Chars(_) => Measure::Full,
+        };
+        self.measure
     }
 
     /// Builds the theme from the named palette (or, for `terminal`, the
     /// terminal's reported colours) plus overrides.
     pub fn theme(&self, term_fg: Option<Rgb>, term_bg: Option<Rgb>) -> Theme {
-        let pal = palette(self.value("theme").unwrap_or(DEFAULT_THEME));
-        let background = self.value("background").unwrap_or(match pal {
-            Some(p) if p.opaque => "theme",
-            _ => "transparent",
+        let pal = self.scheme.palette();
+        let background = self.background.unwrap_or(match pal {
+            Some(p) if p.opaque => Background::Theme,
+            _ => Background::Transparent,
         });
         let base = pal.map(|p| p.base);
-        let page = parse_color(background)
-            .map(|c| [c[0], c[1], c[2]])
-            .or(if background == "terminal" {
-                term_bg
-            } else {
-                None
-            })
-            .or(base)
-            .or(term_bg)
-            .unwrap_or(DEFAULT_BG);
+        let page = match background {
+            Background::Color(c) => c,
+            Background::Terminal => term_bg.or(base).unwrap_or(DEFAULT_BG),
+            Background::Theme | Background::Transparent => base.or(term_bg).unwrap_or(DEFAULT_BG),
+        };
         // A light theme over a dark terminal (or the reverse) would be
         // unreadable without its own background.
         let clashes =
             matches!((base, term_bg), (Some(b), Some(t)) if (luma(b) < 0.5) != (luma(t) < 0.5));
         let bg = match background {
-            "transparent" | "none" if !clashes => None,
+            Background::Transparent if !clashes => None,
             _ => Some(page),
         };
         // Terminals that report only their background (Rex): a palette's
@@ -471,7 +590,8 @@ impl Config {
             PALETTES.iter().find(|p| p.base == bg).map(|p| p.text)
         });
         let fg = self
-            .rgb("foreground")
+            .colors
+            .foreground
             .or(match pal {
                 Some(p) if p.terminal_text => term_fg.or(Some(p.text)),
                 Some(p) => Some(p.text),
@@ -484,19 +604,21 @@ impl Config {
             bg,
             page,
             fg,
-            heading: self.rgb("heading").unwrap_or(fg),
+            heading: self.colors.heading.unwrap_or(fg),
             muted: self
-                .rgb("muted")
+                .colors
+                .muted
                 .or(pal.map(|p| p.muted))
                 .unwrap_or_else(|| mix(fg, page, 0.4)),
-            link: self.rgb("link").or(pal.map(|p| p.link)).unwrap_or(if dark {
+            link: self.colors.link.or(pal.map(|p| p.link)).unwrap_or(if dark {
                 [0x6c, 0xb6, 0xff]
             } else {
                 [0x09, 0x69, 0xda]
             }),
             // Inline code reads as text on a chip; `code` gives it its own colour.
             code_fg: self
-                .rgb("code")
+                .colors
+                .code
                 .or(pal.and_then(|p| p.inline_code))
                 .unwrap_or(fg),
             alerts: alerts.into(),
@@ -538,13 +660,13 @@ impl Config {
             },
             // Fills are the text colour at low opacity, so they suit any background.
             code_bg: self
-                .color("code_background")
+                .colors
+                .code_background
                 .unwrap_or(with_alpha(fg, if dark { 0.08 } else { 0.05 })),
-            rule: self.color("rule").unwrap_or(with_alpha(fg, 0.2)),
-            quote_bar: self.color("quote").unwrap_or(with_alpha(fg, 0.3)),
+            rule: self.colors.rule.unwrap_or(with_alpha(fg, 0.2)),
+            quote_bar: self.colors.quote.unwrap_or(with_alpha(fg, 0.3)),
             density: self.density,
-            chars: self.chars,
-            full: self.full,
+            measure: self.measure,
             heading_weight: self.heading_weight,
         }
     }
@@ -655,7 +777,7 @@ mod tests {
         let t = c.theme(None, None);
         assert_eq!(t.bg, Some([255, 255, 255]));
         assert_eq!(t.link, [255, 0, 0]);
-        assert_eq!(c.scale, 1.5);
+        assert_eq!(c.scale.factor(), 1.5);
         assert_eq!(c.density, 1.0);
         assert_eq!(Config::parse("density = 9").theme(None, None).density, 2.0);
         assert_eq!(
@@ -663,13 +785,48 @@ mod tests {
             1.2
         );
         assert_eq!(c.mono_font.as_deref(), Some("Iosevka"));
-        assert_eq!((c.chars, c.full), (68.0, true));
-        assert!(!Config::parse("width = fixed").full);
-        assert!(!Config::parse("width = 90").full);
-        assert!(Config::parse("width = full").full);
-        assert_eq!(Config::parse("width = 90").chars, 90.0);
-        assert_eq!(Config::parse("width = 5").chars, 30.0);
+        let measure = |s: &str| Config::parse(s).theme(None, None).measure;
+        assert_eq!(measure(""), Measure::Full);
+        assert_eq!(measure("width = full"), Measure::Full);
+        assert_eq!(measure("width = fixed"), Measure::Chars(68.0));
+        assert_eq!(measure("width = 90"), Measure::Chars(90.0));
+        assert_eq!(measure("width = 5"), Measure::Chars(30.0));
         let t = Config::parse("background = terminal").theme(None, Some([1, 2, 3]));
         assert_eq!(t.bg, Some([1, 2, 3]));
+    }
+
+    #[test]
+    fn the_width_toggles_between_full_and_the_configured_column() {
+        let mut c = Config::parse("width = 90");
+        assert_eq!(c.toggle_width(), Measure::Full);
+        assert_eq!(c.toggle_width(), Measure::Chars(90.0));
+        let mut c = Config::parse("");
+        assert_eq!(c.toggle_width(), Measure::Chars(68.0));
+    }
+
+    #[test]
+    fn lines_that_mean_nothing_are_reported_and_leave_the_defaults() {
+        let bad = "theme = nope\n\n# fine\nlink = #zzz\nscale = nan\nscale = -1\n\
+                   width = wide\ndensity = inf\nanimate = maybe\nlinks = #fff\ntheme";
+        let c = Config::parse(bad);
+        assert_eq!(c.ignored.len(), 9);
+        assert_eq!(c.ignored[0], "config line 1 ignored: theme = nope");
+        assert_eq!(c.ignored[1], "config line 4 ignored: link = #zzz");
+        assert!(c.theme(None, None) == Config::parse("").theme(None, None));
+        assert_eq!((c.scale, c.animate), (Zoom::ONE, true));
+        assert_eq!(Config::parse("scale = 1e9").scale.factor(), 4.0);
+    }
+
+    #[test]
+    fn every_documented_key_is_understood() {
+        let sample = "theme = catppuccin-macchiato # also: catppuccin-latte\n\
+                      background = transparent    # or: theme\n\
+                      foreground = #cad3f5\nheading = #cad3f5\nmuted = #939ab7\n\
+                      link = #8aadf4\ncode = #f5a97f\ncode_background = #cad3f514 # alpha\n\
+                      rule = #cad3f533\nquote = #cad3f54d\nfont = Inter\n\
+                      heading_font = Literata\nheading_weight = semibold\n\
+                      mono_font = JetBrains Mono\nscale = 1.0\ndensity = 1.0\n\
+                      width = full\nanimate = true\n";
+        assert_eq!(Config::parse(sample).ignored, [""; 0]);
     }
 }

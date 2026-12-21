@@ -2,23 +2,23 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-use crate::kitty;
+use crate::kitty::{self, ImageId};
 
 const REFUSALS: u8 = 3;
 const REFUSAL_WINDOW: Duration = Duration::from_secs(2);
 
 pub struct Ids {
-    next: u32,
+    next: ImageId,
 }
 
 impl Ids {
-    pub fn new(first: u32) -> Self {
+    pub fn new(first: ImageId) -> Self {
         Ids { next: first }
     }
 
-    pub fn alloc(&mut self) -> u32 {
+    pub fn alloc(&mut self) -> ImageId {
         let id = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
+        self.next = id.next();
         id
     }
 }
@@ -53,7 +53,7 @@ impl<K: Hash + Eq> Losses<K> {
 }
 
 struct Tile {
-    id: u32,
+    id: ImageId,
     pixels: u64,
     used: u64,
 }
@@ -61,7 +61,7 @@ struct Tile {
 #[derive(Default)]
 pub struct Tiles {
     images: HashMap<u64, Tile>,
-    shown: HashMap<u32, u32>,
+    shown: HashMap<ImageId, u32>,
     losses: Losses<u64>,
     clock: u64,
 }
@@ -80,14 +80,14 @@ impl Tiles {
         self.clock
     }
 
-    pub fn get(&mut self, key: u64) -> Option<u32> {
+    pub fn get(&mut self, key: u64) -> Option<ImageId> {
         let tile = self.images.get_mut(&key)?;
         self.clock += 1;
         tile.used = self.clock;
         Some(tile.id)
     }
 
-    pub fn insert(&mut self, key: u64, id: u32, pixels: u64) {
+    pub fn insert(&mut self, key: u64, id: ImageId, pixels: u64) {
         self.clock += 1;
         let tile = Tile {
             id,
@@ -101,7 +101,7 @@ impl Tiles {
         self.losses = Losses::default();
     }
 
-    pub fn show(&mut self, out: &mut Vec<u8>, now: HashMap<u32, u32>) {
+    pub fn show(&mut self, out: &mut Vec<u8>, now: HashMap<ImageId, u32>) {
         for (id, parts) in &self.shown {
             match now.get(id) {
                 None => kitty::unplace(out, *id),
@@ -132,7 +132,7 @@ impl Tiles {
         freed
     }
 
-    pub fn lost(&mut self, id: u32, now: Instant) {
+    pub fn lost(&mut self, id: ImageId, now: Instant) {
         let key = (self.images.iter()).find_map(|(key, tile)| (tile.id == id).then_some(*key));
         if let Some(key) = key {
             self.images.remove(&key);
@@ -153,10 +153,14 @@ impl Tiles {
 mod tests {
     use super::*;
 
+    fn id(n: u32) -> ImageId {
+        ImageId::new(n).unwrap()
+    }
+
     fn freed(ids: &[u32]) -> Vec<u8> {
         let mut out = Vec::new();
-        for id in ids {
-            kitty::free(&mut out, *id);
+        for n in ids {
+            kitty::free(&mut out, id(*n));
         }
         out
     }
@@ -164,27 +168,27 @@ mod tests {
     #[test]
     fn trimming_frees_the_images_unused_longest_down_to_the_budget() {
         let mut tiles = Tiles::default();
-        tiles.insert(10, 5, 100);
-        tiles.insert(11, 6, 100);
-        tiles.insert(12, 7, 100);
-        assert_eq!(tiles.get(10), Some(5));
+        tiles.insert(10, id(5), 100);
+        tiles.insert(11, id(6), 100);
+        tiles.insert(12, id(7), 100);
+        assert_eq!(tiles.get(10), Some(id(5)));
         let mut out = Vec::new();
         assert!(tiles.trim(&mut out, 150, tiles.now()));
         assert_eq!(out, freed(&[6, 7]));
-        assert_eq!((tiles.get(10), tiles.get(11)), (Some(5), None));
+        assert_eq!((tiles.get(10), tiles.get(11)), (Some(id(5)), None));
         assert!(!tiles.trim(&mut out, 150, tiles.now()));
     }
 
     #[test]
     fn trimming_spares_images_on_screen_and_those_used_since() {
         let mut tiles = Tiles::default();
-        tiles.insert(10, 5, 100);
-        tiles.insert(11, 6, 100);
-        tiles.insert(12, 7, 100);
+        tiles.insert(10, id(5), 100);
+        tiles.insert(11, id(6), 100);
+        tiles.insert(12, id(7), 100);
         let mut out = Vec::new();
-        tiles.show(&mut out, HashMap::from([(5, 1)]));
+        tiles.show(&mut out, HashMap::from([(id(5), 1)]));
         let since = tiles.now();
-        assert_eq!(tiles.get(12), Some(7));
+        assert_eq!(tiles.get(12), Some(id(7)));
         out.clear();
         assert!(tiles.trim(&mut out, 0, since));
         assert_eq!(out, freed(&[6]));
@@ -195,14 +199,14 @@ mod tests {
     fn an_image_no_longer_shown_is_unplaced_and_one_shown_less_loses_parts() {
         let mut tiles = Tiles::default();
         let mut out = Vec::new();
-        tiles.show(&mut out, HashMap::from([(5, 3), (6, 1)]));
+        tiles.show(&mut out, HashMap::from([(id(5), 3), (id(6), 1)]));
         assert_eq!(out, b"");
-        tiles.show(&mut out, HashMap::from([(5, 1)]));
+        tiles.show(&mut out, HashMap::from([(id(5), 1)]));
         let mut gone = Vec::new();
-        kitty::unplace_part(&mut gone, 5, 2);
-        kitty::unplace_part(&mut gone, 5, 3);
+        kitty::unplace_part(&mut gone, id(5), 2);
+        kitty::unplace_part(&mut gone, id(5), 3);
         let mut whole = Vec::new();
-        kitty::unplace(&mut whole, 6);
+        kitty::unplace(&mut whole, id(6));
         let either = [
             [gone.clone(), whole.clone()].concat(),
             [whole, gone].concat(),
@@ -214,7 +218,7 @@ mod tests {
     fn a_tile_lost_three_times_running_is_refused_until_the_next_layout() {
         let mut tiles = Tiles::default();
         let start = Instant::now();
-        for (n, id) in [5, 6, 7].into_iter().enumerate() {
+        for (n, id) in [5, 6, 7].map(id).into_iter().enumerate() {
             assert!(!tiles.refused(40));
             tiles.insert(40, id, 1);
             tiles.lost(id, start + Duration::from_millis(10 * n as u64));
@@ -230,7 +234,7 @@ mod tests {
     fn tiles_lost_now_and_then_are_uploaded_again() {
         let mut tiles = Tiles::default();
         let start = Instant::now();
-        for (n, id) in (5..15).enumerate() {
+        for (n, id) in (5..15).map(id).enumerate() {
             tiles.insert(40, id, 1);
             tiles.lost(id, start + REFUSAL_WINDOW * 2 * n as u32);
         }

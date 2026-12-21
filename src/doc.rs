@@ -2,6 +2,8 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 
+use crate::highlight::Lang;
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct SpanStyle {
     pub bold: bool,
@@ -23,10 +25,10 @@ pub type Row = Vec<Vec<Span>>;
 
 #[derive(PartialEq)]
 pub enum Block {
-    Heading(u8, Vec<Span>),
+    Heading(HeadingLevel, Vec<Span>),
     Paragraph(Vec<Span>),
-    /// Language from the fence's info string, and the code.
-    Code(Option<String>, String),
+    /// Language from the fence's info string, if known, and the code.
+    Code(Option<Lang>, String),
     Quote(Option<BlockQuoteKind>, Vec<Block>),
     List(Option<u64>, Vec<Item>),
     Rule,
@@ -48,6 +50,11 @@ pub struct Doc {
     pub links: Vec<String>,
 }
 
+enum Verbatim {
+    Code(Option<Lang>, String),
+    Html(String),
+}
+
 enum Frame {
     Root,
     Quote(Option<BlockQuoteKind>),
@@ -67,10 +74,7 @@ struct Builder {
     links: Vec<String>,
     image: Option<(String, String)>,
     images: Vec<(String, String)>,
-    heading: Option<u8>,
-    code: Option<String>,
-    lang: Option<String>,
-    html: Option<String>,
+    verbatim: Option<Verbatim>,
     table: Option<(Vec<Alignment>, Vec<Row>)>,
     row: Vec<Vec<Span>>,
     offset: usize,
@@ -89,12 +93,8 @@ impl Builder {
             alt.push_str(t);
             return;
         }
-        if let Some(c) = &mut self.code {
-            c.push_str(t);
-            return;
-        }
-        if let Some(h) = &mut self.html {
-            h.push_str(t);
+        if let Some(Verbatim::Code(_, s) | Verbatim::Html(s)) = &mut self.verbatim {
+            s.push_str(t);
             return;
         }
         let style = SpanStyle {
@@ -185,10 +185,7 @@ pub fn parse(src: &str) -> Doc {
         links: Vec::new(),
         image: None,
         images: Vec::new(),
-        heading: None,
-        code: None,
-        lang: None,
-        html: None,
+        verbatim: None,
         table: None,
         row: Vec::new(),
         offset: 0,
@@ -199,11 +196,7 @@ pub fn parse(src: &str) -> Doc {
         }
         match ev {
             Event::Start(tag) => match tag {
-                Tag::Paragraph => b.flush(),
-                Tag::Heading { level, .. } => {
-                    b.flush();
-                    b.heading = Some(heading_level(level));
-                }
+                Tag::Paragraph | Tag::Heading { .. } => b.flush(),
                 Tag::BlockQuote(kind) => {
                     b.flush();
                     b.stack.push((Frame::Quote(kind), Vec::new()));
@@ -215,19 +208,18 @@ pub fn parse(src: &str) -> Doc {
                 }
                 Tag::CodeBlock(kind) => {
                     b.flush();
-                    b.code = Some(String::new());
-                    b.lang = match kind {
+                    let lang = match kind {
                         CodeBlockKind::Fenced(info) => info
                             .split([',', ' ', '{'])
                             .next()
-                            .filter(|l| !l.is_empty())
-                            .map(str::to_ascii_lowercase),
+                            .and_then(|tag| Lang::from_tag(&tag.to_ascii_lowercase())),
                         CodeBlockKind::Indented => None,
                     };
+                    b.verbatim = Some(Verbatim::Code(lang, String::new()));
                 }
                 Tag::HtmlBlock => {
                     b.flush();
-                    b.html = Some(String::new());
+                    b.verbatim = Some(Verbatim::Html(String::new()));
                 }
                 Tag::List(start) => {
                     b.flush();
@@ -254,8 +246,7 @@ pub fn parse(src: &str) -> Doc {
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph => b.flush(),
-                TagEnd::Heading(_) => {
-                    let level = b.heading.take().unwrap_or(1);
+                TagEnd::Heading(level) => {
                     let spans = b.take_spans();
                     b.push_block(Block::Heading(level, spans));
                     b.flush();
@@ -264,21 +255,21 @@ pub fn parse(src: &str) -> Doc {
                 | TagEnd::Item
                 | TagEnd::List(_)
                 | TagEnd::FootnoteDefinition => b.close_frame(),
-                TagEnd::CodeBlock => {
-                    let mut code = b.code.take().unwrap_or_default();
-                    if code.ends_with('\n') {
-                        code.pop();
+                TagEnd::CodeBlock | TagEnd::HtmlBlock => match b.verbatim.take() {
+                    Some(Verbatim::Code(lang, mut code)) => {
+                        if code.ends_with('\n') {
+                            code.pop();
+                        }
+                        b.push_block(Block::Code(lang, code));
                     }
-                    let lang = b.lang.take();
-                    b.push_block(Block::Code(lang, code));
-                }
-                TagEnd::HtmlBlock => {
-                    let html = b.html.take().unwrap_or_default();
-                    let html = html.trim_end();
-                    if !html.is_empty() && !is_html_comment(html) {
-                        b.push_block(Block::Html(html.to_string()));
+                    Some(Verbatim::Html(html)) => {
+                        let html = html.trim_end();
+                        if !html.is_empty() && !is_html_comment(html) {
+                            b.push_block(Block::Html(html.to_string()));
+                        }
                     }
-                }
+                    None => {}
+                },
                 TagEnd::TableCell => {
                     let cell = b.take_spans();
                     b.row.push(cell);
@@ -346,17 +337,6 @@ pub fn parse(src: &str) -> Doc {
 
 fn is_html_comment(s: &str) -> bool {
     s.starts_with("<!--") && s.ends_with("-->")
-}
-
-fn heading_level(l: HeadingLevel) -> u8 {
-    match l {
-        HeadingLevel::H1 => 1,
-        HeadingLevel::H2 => 2,
-        HeadingLevel::H3 => 3,
-        HeadingLevel::H4 => 4,
-        HeadingLevel::H5 => 5,
-        HeadingLevel::H6 => 6,
-    }
 }
 
 /// GitHub-style heading anchor.

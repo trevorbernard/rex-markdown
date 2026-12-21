@@ -13,12 +13,15 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::termios::{self, OptionalActions, Termios};
 
 use crate::canvas::Rgb;
+use crate::kitty::ImageId;
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 static PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l";
+
+const ESC_WAIT: Duration = Duration::from_millis(10);
 
 pub fn keep_panics() {
     std::panic::set_hook(Box::new(|info| {
@@ -212,7 +215,15 @@ impl Tty {
         (ready(0), slots.map(|s| s.is_some_and(ready)))
     }
 
-    pub fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+    pub fn read_events(&mut self, pending: &mut Vec<u8>) -> io::Result<Vec<Event>> {
+        self.read_some(pending)?;
+        while pending.last() == Some(&0x1b) && self.wait(ESC_WAIT) {
+            self.read_some(pending)?;
+        }
+        Ok(parse_events(pending))
+    }
+
+    fn read_some(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
         let mut tmp = [0u8; 4096];
         let n = self.file.read(&mut tmp)?;
         if n == 0 {
@@ -336,7 +347,7 @@ pub enum Event {
     /// Pointer moved with no button held (any-motion tracking, mode 1003), at cell (x, y).
     Move(u16, u16),
     /// The terminal no longer has kitty image `id` (an error reply to a placement).
-    ImageGone(u32),
+    ImageGone(ImageId),
     /// A late answer to a colour query: OSC 10 (foreground) or 11 (background).
     Foreground(Rgb),
     Background(Rgb),
@@ -350,7 +361,7 @@ pub fn copy(out: &mut Vec<u8>, text: &str) {
 }
 
 /// Decodes complete key sequences from `buf`, leaving any partial one in place.
-pub fn parse_events(buf: &mut Vec<u8>) -> Vec<Event> {
+fn parse_events(buf: &mut Vec<u8>) -> Vec<Event> {
     let mut keys = Vec::new();
     let mut i = 0;
     while i < buf.len() {
@@ -390,7 +401,7 @@ fn graphics_error(s: &[u8]) -> Option<Event> {
         return None;
     }
     let id = keys.split(',').find_map(|kv| kv.strip_prefix("i="))?;
-    id.parse().ok().map(Event::ImageGone)
+    id.parse().ok().and_then(ImageId::new).map(Event::ImageGone)
 }
 
 /// `ESC ] 10;rgb:… ST` or `ESC ] 11;rgb:… ST`.
@@ -500,7 +511,10 @@ mod tests {
         assert_eq!(b, b"\x1b[");
 
         let mut b = b"\x1b_Gi=5;OK\x1b\\\x1b_Gi=99,p=1;ENOENT: image not found\x1b\\".to_vec();
-        assert_eq!(parse_events(&mut b), vec![Event::ImageGone(99)]);
+        assert_eq!(
+            parse_events(&mut b),
+            vec![Event::ImageGone(ImageId::new(99).unwrap())]
+        );
         let mut b = b"\x1b]11;rgb:2424/2727/3a3a\x1b\\\x1b]10;rgb:ff/ff/ff\x07".to_vec();
         assert_eq!(
             parse_events(&mut b),
@@ -509,6 +523,26 @@ mod tests {
                 Event::Foreground([255; 3])
             ]
         );
+    }
+
+    #[test]
+    fn a_sequence_cut_after_its_escape_is_not_an_escape_key() {
+        let (mut terminal, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut tty = Tty {
+            file: File::from(std::os::fd::OwnedFd::from(ours)),
+            saved: None,
+            entered: false,
+        };
+        let motion = b"\x1b[<35;10;10M";
+        let mut sent = vec![b'j'; 4095];
+        sent.extend_from_slice(motion);
+        terminal.write_all(&sent).unwrap();
+        let mut pending = Vec::new();
+        let events = tty.read_events(&mut pending).unwrap();
+        assert_eq!(events.len(), 4096);
+        assert_eq!(events.last(), Some(&Event::Move(10, 10)));
+        terminal.write_all(b"\x1b").unwrap();
+        assert_eq!(tty.read_events(&mut pending).unwrap(), [Event::Esc]);
     }
 
     #[test]

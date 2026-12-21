@@ -10,12 +10,12 @@ use cosmic_text::{
     render_decoration,
 };
 use image::RgbaImage;
-use pulldown_cmark::{Alignment, BlockQuoteKind};
+use pulldown_cmark::{Alignment, BlockQuoteKind, HeadingLevel};
 
 use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
 use crate::doc::{Block, Doc, Row, Span, SpanStyle, slug};
-use crate::highlight;
-use crate::theme::Theme;
+use crate::highlight::{self, Lang};
+use crate::theme::{Measure, Theme};
 
 pub struct Fonts {
     pub fs: FontSystem,
@@ -369,7 +369,7 @@ pub struct Geometry {
 }
 
 pub struct Heading {
-    pub level: u8,
+    pub level: HeadingLevel,
     pub text: String,
     pub y: f32,
 }
@@ -403,6 +403,7 @@ pub struct Scroller {
     pub w: f32,
     pub h: f32,
     pub content_w: f32,
+    pub text: u64,
     /// Identifies the rendered pixels: text, colours and size.
     pub key: u64,
     /// Top and thickness of the scrollbar track below the text.
@@ -413,6 +414,10 @@ pub struct Scroller {
 }
 
 impl Scroller {
+    pub fn clamp(&self, off: f32) -> f32 {
+        off.clamp(0.0, (self.content_w - self.w).max(0.0)).round()
+    }
+
     /// Thumb width: the window's share of the content, at least 4 bar heights.
     pub fn thumb_w(&self) -> f32 {
         (self.w * self.w / self.content_w)
@@ -836,11 +841,11 @@ impl<'a> Ctx<'a> {
     /// The space between `prev` and `b`, `gap` unless a heading is involved.
     fn gap(&self, prev: &Block, b: &Block, gap: f32) -> f32 {
         match (prev, b) {
-            (Block::Heading(1, _), Block::Heading(..)) => self.sp(H3_ABOVE),
-            (Block::Heading(1, _), _) => self.sp(H1_BELOW),
-            (Block::Heading(2, _), _) => self.sp(H2_BELOW),
+            (Block::Heading(HeadingLevel::H1, _), Block::Heading(..)) => self.sp(H3_ABOVE),
+            (Block::Heading(HeadingLevel::H1, _), _) => self.sp(H1_BELOW),
+            (Block::Heading(HeadingLevel::H2, _), _) => self.sp(H2_BELOW),
             (Block::Heading(..), _) => self.sp(H3_BELOW),
-            (_, Block::Heading(l, _)) if *l <= 2 => self.sp(H12_ABOVE),
+            (_, Block::Heading(l, _)) if *l <= HeadingLevel::H2 => self.sp(H12_ABOVE),
             (_, Block::Heading(..)) => self.sp(H3_ABOVE),
             _ => gap,
         }
@@ -850,15 +855,15 @@ impl<'a> Ctx<'a> {
         let base = self.base;
         match b {
             Block::Heading(level, spans) => {
-                let scale = HEADING_SCALE[(*level as usize - 1).min(5)];
+                let scale = HEADING_SCALE[*level as usize - 1];
                 let st = TextStyle {
                     size: base * scale,
                     line: self.lead(match level {
-                        1 => 1.15,
-                        2 => 1.2,
+                        HeadingLevel::H1 => 1.15,
+                        HeadingLevel::H2 => 1.2,
                         _ => 1.3,
                     }),
-                    weight: Weight(if *level <= 3 {
+                    weight: Weight(if *level <= HeadingLevel::H3 {
                         self.theme.heading_weight
                     } else {
                         self.theme.heading_weight.max(600)
@@ -867,7 +872,7 @@ impl<'a> Ctx<'a> {
                     heading: true,
                     color: if fg != self.theme.fg {
                         fg
-                    } else if *level >= 6 {
+                    } else if *level == HeadingLevel::H6 {
                         self.theme.muted
                     } else {
                         self.theme.heading
@@ -892,7 +897,7 @@ impl<'a> Ctx<'a> {
             Block::Paragraph(spans) => y + self.text(spans, x, y, w, self.body(fg)),
             Block::Code(lang, code) => {
                 let bg = Some(self.theme.code_bg);
-                self.code(code, lang.as_deref(), x, y, w, bg, fg)
+                self.code(code, *lang, x, y, w, bg, fg)
             }
             Block::Html(html) => self.code(html, None, x, y, w, None, self.theme.muted),
             Block::Quote(kind, blocks) => {
@@ -1004,7 +1009,7 @@ impl<'a> Ctx<'a> {
     fn code(
         &mut self,
         code: &str,
-        lang: Option<&str>,
+        lang: Option<Lang>,
         x: f32,
         y: f32,
         w: f32,
@@ -1088,6 +1093,7 @@ impl<'a> Ctx<'a> {
                 w: sw,
                 h: buf_height(&buf).ceil(),
                 content_w: natural.ceil(),
+                text: hashed(code),
                 key: hasher.finish(),
                 bar_y: self.origin + bar_y,
                 bar,
@@ -1435,10 +1441,9 @@ fn measure<'a>(
     width: u32,
     base: f32,
 ) -> (Ctx<'a>, Geometry) {
-    let margin = if theme.full {
-        (base * 2.8).min(width as f32 * 0.08)
-    } else {
-        (base * 1.5).min(width as f32 * 0.05)
+    let margin = match theme.measure {
+        Measure::Full => (base * 2.8).min(width as f32 * 0.08),
+        Measure::Chars(_) => (base * 1.5).min(width as f32 * 0.05),
     }
     .max(base * 0.6);
     let avail = (width as f32 - 2.0 * margin).max(base * 8.0);
@@ -1485,10 +1490,9 @@ fn measure<'a>(
     let probe = ctx.shape(sample, ctx.body(theme.fg), None, None);
     let ch = buf_width(&probe) / sample[0].text.chars().count() as f32;
     ctx.baseline = probe.layout_runs().next().map_or(base, |r| r.line_y);
-    let col = if theme.full {
-        avail.round()
-    } else {
-        avail.min((ch * theme.chars).round())
+    let col = match theme.measure {
+        Measure::Full => avail.round(),
+        Measure::Chars(n) => avail.min((ch * n).round()),
     };
     let x = ((width as f32 - col) / 2.0).max(0.0).round();
     let wide = avail.min(col * BREAKOUT);

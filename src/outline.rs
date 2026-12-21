@@ -2,21 +2,22 @@
 //! opens into a panel of heading titles on hover (or `t`).
 
 use cosmic_text::Weight;
+use pulldown_cmark::HeadingLevel;
 
 use crate::canvas::{Canvas, Rgb, Rgba, solid_core};
-use crate::kitty;
+use crate::kitty::{self, Cell, ImageId};
 use crate::layout::{self, Fonts, Heading};
 use crate::theme::Theme;
 
 /// Deepest heading level shown.
-const MAX_LEVEL: u8 = 3;
+const MAX_LEVEL: HeadingLevel = HeadingLevel::H3;
 
 /// Where the outline can go, in pane pixels.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Geom {
     pub width: u32,
     pub area_h: u32,
-    pub cell: (u32, u32),
+    pub cell: Cell,
     pub base: f32,
     /// Right edge of the text column.
     pub column_right: f32,
@@ -46,43 +47,69 @@ struct Drawn {
     geom: Geom,
 }
 
+struct Uploaded {
+    drawn: Drawn,
+    at: Option<(u32, u32)>,
+}
+
+struct Overlay {
+    id: ImageId,
+    uploaded: Option<Uploaded>,
+}
+
+impl Overlay {
+    fn new(id: ImageId) -> Self {
+        Overlay { id, uploaded: None }
+    }
+
+    fn shows(&self, drawn: &Drawn) -> bool {
+        self.uploaded.as_ref().is_some_and(|u| u.drawn == *drawn)
+    }
+
+    fn upload(&mut self, out: &mut Vec<u8>, drawn: Drawn, canvas: &Canvas) {
+        kitty::transmit(out, self.id, canvas.w as u32, canvas.h as u32, &canvas.data);
+        self.uploaded = Some(Uploaded { drawn, at: None });
+    }
+
+    fn place(&mut self, out: &mut Vec<u8>, at: (u32, u32), cell: Cell) {
+        if let Some(uploaded) = &mut self.uploaded
+            && uploaded.at != Some(at)
+        {
+            kitty::overlay(out, self.id, at.0, at.1, cell);
+            uploaded.at = Some(at);
+        }
+    }
+
+    fn hide(&mut self, out: &mut Vec<u8>) {
+        if let Some(uploaded) = &mut self.uploaded
+            && uploaded.at.take().is_some()
+        {
+            kitty::unplace(out, self.id);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Panel {
+    Closed,
+    Hovered { sel: Option<usize> },
+    Open { sel: Option<usize>, hovered: bool },
+}
+
 pub struct Outline {
-    rail_id: u32,
-    panel_id: u32,
-    /// Opened from the keyboard; stays open until closed.
-    pub open: bool,
-    /// The pointer is over the rail or panel.
-    pub hover: bool,
-    /// Highlighted entry, as an index into `entries`.
-    pub sel: Option<usize>,
+    rail_image: Overlay,
+    panel_image: Overlay,
+    state: Panel,
+    /// Headings shown, as indices into `Layout::headings`.
+    entries: Vec<usize>,
     /// Bumped when the headings change.
-    pub generation: u64,
+    generation: u64,
     /// Shown in the panel header: the document's name.
-    pub title: String,
+    title: String,
     rail: Option<Rect>,
     panel: Option<Rect>,
-    rail_drawn: Option<Drawn>,
-    panel_drawn: Option<Drawn>,
-    /// Where each image is placed; placements persist, so re-place only on a move.
-    rail_at: Option<(u32, u32)>,
-    panel_at: Option<(u32, u32)>,
     /// Panel rows: entry index and row rect, in pane pixels.
     rows: Vec<(usize, Rect)>,
-}
-
-/// Headings shown in the outline, as indices into `Layout::headings`.
-pub fn entries(headings: &[Heading]) -> Vec<usize> {
-    (0..headings.len())
-        .filter(|&i| headings[i].level <= MAX_LEVEL)
-        .collect()
-}
-
-/// The entry whose section contains document offset `y`.
-pub fn current(headings: &[Heading], entries: &[usize], y: f32) -> usize {
-    entries
-        .iter()
-        .rposition(|&i| headings[i].y <= y)
-        .unwrap_or(0)
 }
 
 fn rgba(c: Rgb, a: f32) -> Rgba {
@@ -90,27 +117,132 @@ fn rgba(c: Rgb, a: f32) -> Rgba {
 }
 
 impl Outline {
-    pub fn new(rail_id: u32, panel_id: u32) -> Self {
+    pub fn new(rail: ImageId, panel: ImageId) -> Self {
         Outline {
-            rail_id,
-            panel_id,
-            open: false,
-            hover: false,
-            sel: None,
+            rail_image: Overlay::new(rail),
+            panel_image: Overlay::new(panel),
+            state: Panel::Closed,
+            entries: Vec::new(),
             generation: 0,
             title: String::new(),
             rail: None,
             panel: None,
-            rail_drawn: None,
-            panel_drawn: None,
-            rail_at: None,
-            panel_at: None,
             rows: Vec::new(),
         }
     }
 
-    pub fn shown(&self) -> bool {
-        self.open || self.hover
+    pub fn relaid(&mut self, title: String, headings: &[Heading]) {
+        self.generation += 1;
+        self.title = title;
+        self.entries = (0..headings.len())
+            .filter(|&i| headings[i].level <= MAX_LEVEL)
+            .collect();
+        self.state = match self.state {
+            _ if self.is_empty() => Panel::Closed,
+            Panel::Closed => Panel::Closed,
+            Panel::Hovered { .. } => Panel::Hovered { sel: None },
+            Panel::Open { hovered, .. } => Panel::Open { sel: None, hovered },
+        };
+    }
+
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.len() < 2
+    }
+
+    /// The entry whose section contains document offset `y`.
+    pub fn current(&self, headings: &[Heading], y: f32) -> usize {
+        self.entries
+            .iter()
+            .rposition(|&i| headings[i].y <= y)
+            .unwrap_or(0)
+    }
+
+    pub fn heading(&self, entry: usize) -> Option<usize> {
+        self.entries.get(entry).copied()
+    }
+
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, Panel::Open { .. })
+    }
+
+    fn shown(&self) -> bool {
+        self.state != Panel::Closed
+    }
+
+    pub fn sel(&self) -> Option<usize> {
+        match self.state {
+            Panel::Closed => None,
+            Panel::Hovered { sel } | Panel::Open { sel, .. } => sel,
+        }
+    }
+
+    fn hovered(&self) -> bool {
+        match self.state {
+            Panel::Closed => false,
+            Panel::Hovered { .. } => true,
+            Panel::Open { hovered, .. } => hovered,
+        }
+    }
+
+    pub fn open(&mut self, sel: usize) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.state = Panel::Open {
+            sel: Some(sel.min(self.entries.len() - 1)),
+            hovered: self.hovered(),
+        };
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.state = if self.hovered() {
+            Panel::Hovered { sel: None }
+        } else {
+            Panel::Closed
+        };
+    }
+
+    pub fn toggle(&mut self) {
+        if self.is_open() {
+            self.close();
+        } else if !self.is_empty() {
+            self.state = Panel::Open {
+                sel: self.sel(),
+                hovered: self.hovered(),
+            };
+        }
+    }
+
+    pub fn pointer(&mut self, x: f32, y: f32) -> bool {
+        let over = self.contains(x, y);
+        let row = self.row_at(x, y).or(self.sel());
+        let next = match self.state {
+            Panel::Open { sel, .. } => Panel::Open {
+                sel: if over { row } else { sel },
+                hovered: over,
+            },
+            _ if over => Panel::Hovered { sel: row },
+            _ => Panel::Closed,
+        };
+        let changed = next != self.state;
+        self.state = next;
+        changed
+    }
+
+    pub fn pointer_left(&mut self) {
+        self.state = match self.state {
+            Panel::Open { sel, .. } => Panel::Open {
+                sel,
+                hovered: false,
+            },
+            _ => Panel::Closed,
+        };
     }
 
     /// Whether (x, y) in pane pixels is over the rail (with some slack) or the panel.
@@ -150,51 +282,39 @@ impl Outline {
         current: usize,
         geom: Geom,
     ) {
-        let entries = entries(headings);
         self.rail = None;
-        if entries.len() < 2 {
-            self.hide(out);
+        if self.is_empty() {
+            self.rail_image.hide(out);
+            self.hide_panel(out);
             return;
         }
-        self.draw_rail(out, theme, headings, &entries, current, geom);
+        self.draw_rail(out, theme, headings, current, geom);
         if self.shown() {
-            self.draw_panel(out, fonts, theme, headings, &entries, current, geom);
-        } else if self.panel.take().is_some() {
-            kitty::unplace(out, self.panel_id);
-            self.panel_at = None;
-            self.rows.clear();
+            self.draw_panel(out, fonts, theme, headings, current, geom);
+        } else {
+            self.hide_panel(out);
         }
     }
 
-    pub fn hide(&mut self, out: &mut Vec<u8>) {
-        if self.rail_drawn.take().is_some() {
-            kitty::unplace(out, self.rail_id);
-        }
-        if self.panel.take().is_some() {
-            kitty::unplace(out, self.panel_id);
-        }
-        (self.rail_at, self.panel_at) = (None, None);
-        self.rail = None;
+    fn hide_panel(&mut self, out: &mut Vec<u8>) {
+        self.panel_image.hide(out);
+        self.panel = None;
         self.rows.clear();
     }
 
     /// The terminal reported image `id` missing: upload it again if it's ours.
-    pub fn lost(&mut self, id: u32) -> bool {
-        if id == self.rail_id {
-            self.rail_drawn = None;
-            self.rail_at = None;
-        } else if id == self.panel_id {
-            self.panel_drawn = None;
-            self.panel_at = None;
-        } else {
+    pub fn lost(&mut self, id: ImageId) -> bool {
+        let mut ours = [&mut self.rail_image, &mut self.panel_image].into_iter();
+        let Some(image) = ours.find(|image| image.id == id) else {
             return false;
-        }
+        };
+        image.uploaded = None;
         true
     }
 
     pub fn free(&self, out: &mut Vec<u8>) {
-        kitty::free(out, self.rail_id);
-        kitty::free(out, self.panel_id);
+        kitty::free(out, self.rail_image.id);
+        kitty::free(out, self.panel_image.id);
     }
 
     fn draw_rail(
@@ -202,11 +322,11 @@ impl Outline {
         out: &mut Vec<u8>,
         theme: &Theme,
         headings: &[Heading],
-        entries: &[usize],
         current: usize,
         geom: Geom,
     ) {
         let b = geom.base;
+        let entries = &self.entries;
         let n = entries.len() as f32;
         let thick = (b * 0.1).round().max(2.0);
         let pitch = (geom.area_h as f32 * 0.7 / n)
@@ -219,10 +339,7 @@ impl Outline {
         let y = ((geom.area_h as f32 - h) / 2.0).max(0.0).round();
         if x < geom.column_right + b * 0.8 || h > geom.area_h as f32 {
             // No room beside the text: the panel still opens with `t`.
-            if self.rail_drawn.take().is_some() {
-                kitty::unplace(out, self.rail_id);
-            }
-            self.rail_at = None;
+            self.rail_image.hide(out);
             return;
         }
         let rect = Rect { x, y, w, h };
@@ -234,29 +351,23 @@ impl Outline {
             first: 0,
             geom,
         };
-        if self.rail_drawn.as_ref() != Some(&drawn) {
+        if !self.rail_image.shows(&drawn) {
             let top = entries
                 .iter()
                 .map(|&i| headings[i].level)
                 .min()
-                .unwrap_or(1);
+                .unwrap_or(HeadingLevel::H1);
             let mut c = Canvas::new(w as u32, h as u32, 0, None);
             for (k, &i) in entries.iter().enumerate() {
-                let depth = (headings[i].level - top) as f32;
+                let depth = (headings[i].level as u8 - top as u8) as f32;
                 let len = (w * (1.0 - 0.25 * depth)).max(w * 0.4).round();
                 let alpha = if k == current { 0.9 } else { 0.28 };
                 let dy = k as f32 * pitch + ((pitch - thick) / 2.0).floor();
                 c.round_rect(w - len, dy, len, thick, thick / 2.0, rgba(theme.fg, alpha));
             }
-            kitty::transmit(out, self.rail_id, w as u32, h as u32, &c.data);
-            self.rail_drawn = Some(drawn);
-            self.rail_at = None;
+            self.rail_image.upload(out, drawn, &c);
         }
-        let at = (x as u32, y as u32);
-        if self.rail_at != Some(at) {
-            kitty::overlay(out, self.rail_id, at.0, at.1, geom.cell);
-            self.rail_at = Some(at);
-        }
+        self.rail_image.place(out, (x as u32, y as u32), geom.cell);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,11 +379,12 @@ impl Outline {
         fonts: &mut Fonts,
         theme: &Theme,
         headings: &[Heading],
-        entries: &[usize],
         current: usize,
         geom: Geom,
     ) {
         let b = geom.base;
+        let entries = &self.entries;
+        let sel = self.sel();
         let size = (b * 0.78).round();
         let row_h = (size * 2.05).round();
         let pad = (b * 0.4).round();
@@ -284,8 +396,8 @@ impl Outline {
         let guide_x = title_x;
         let text_x = (guide_x + pad * 0.9).round();
         let indent = (pad * 0.9).round();
-        let levels: Vec<u8> = entries.iter().map(|&i| headings[i].level).collect();
-        let top = levels.iter().copied().min().unwrap_or(1);
+        let levels: Vec<HeadingLevel> = entries.iter().map(|&i| headings[i].level).collect();
+        let top = levels.iter().copied().min().unwrap_or(HeadingLevel::H1);
         // A lone top-level heading is the document's title: it sits with the
         // sections rather than above them.
         let top = match levels.iter().filter(|&&l| l == top).count() {
@@ -301,7 +413,7 @@ impl Outline {
         let labels: Vec<_> = entries
             .iter()
             .map(|&i| {
-                let depth = headings[i].level.saturating_sub(top) as f32;
+                let depth = (headings[i].level as u8).saturating_sub(top as u8) as f32;
                 let room = max_w - text_x - pad - depth * indent;
                 let buf = layout::label(fonts, &headings[i].text, size, Weight::NORMAL, room);
                 (depth, buf)
@@ -330,7 +442,7 @@ impl Outline {
             .floor()
             .max(1.0) as usize;
         let visible = entries.len().min(fit);
-        let focus = self.sel.unwrap_or(current);
+        let focus = sel.unwrap_or(current);
         let first = focus
             .saturating_sub(visible / 2)
             .min(entries.len() - visible);
@@ -361,11 +473,11 @@ impl Outline {
         let drawn = Drawn {
             generation: self.generation,
             current,
-            sel: self.sel,
+            sel,
             first,
             geom,
         };
-        if self.panel_drawn.as_ref() != Some(&drawn) {
+        if !self.panel_image.shows(&drawn) {
             let (cw, ch) = (w + 2.0 * m, h + 2.0 * m);
             let mut c = Canvas::new(cw as u32, ch as u32, 0, None);
             let dark = crate::canvas::luma(theme.page) < 0.5;
@@ -438,7 +550,7 @@ impl Outline {
             for (k, (depth, buf)) in labels[first..first + visible].iter().enumerate() {
                 let e = first + k;
                 let ry = ly + k as f32 * row_h;
-                if Some(e) == self.sel {
+                if Some(e) == sel {
                     let hx = gx + pad * 0.4;
                     let hl = rgba(theme.fg, 0.07);
                     c.round_rect(
@@ -465,14 +577,9 @@ impl Outline {
                 let ty = ry + ((row_h - layout::buf_height(buf)) / 2.0).round();
                 layout::draw_text(fonts, &mut c, ox + text_x + depth * indent, ty, buf, color);
             }
-            kitty::transmit(out, self.panel_id, cw as u32, ch as u32, &c.data);
-            self.panel_drawn = Some(drawn);
-            self.panel_at = None;
+            self.panel_image.upload(out, drawn, &c);
         }
         let at = ((x - m) as u32, (y - m) as u32);
-        if self.panel_at != Some(at) {
-            kitty::overlay(out, self.panel_id, at.0, at.1, geom.cell);
-            self.panel_at = Some(at);
-        }
+        self.panel_image.place(out, at, geom.cell);
     }
 }
