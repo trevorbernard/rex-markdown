@@ -448,10 +448,12 @@ impl Viewer {
             let tx = s.x as i32 + dx + s.thumb_x(off) as i32;
             let (b_top, b_bot) = (top.max(by), (top + area).min(by + bh));
             let thumb = piece(key, Piece::Thumb { w: tw });
-            if b_bot > b_top && tx >= 0 && !self.tiles.refused(thumb) {
+            let (t_lo, t_hi) = (tx.max(0), (tx + tw as i32).min(width));
+            if b_bot > b_top && t_hi > t_lo && !self.tiles.refused(thumb) {
                 let id = self.ensure_thumb(i, thumb);
-                let src = [0, b_top - by, tw, b_bot - b_top];
-                place(&mut self.out, id, tx as u32, b_top - top, src);
+                let (sx, w) = ((t_lo - tx) as u32, (t_hi - t_lo) as u32);
+                let src = [sx, b_top - by, w, b_bot - b_top];
+                place(&mut self.out, id, t_lo as u32, b_top - top, src);
             }
             let s = &self.layout.scrollers[i];
             let mut x0 = s.x as i32 + dx;
@@ -1305,6 +1307,11 @@ pub fn render_png(file: Option<&Path>, out: &Path, width: u32) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io::Read;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use flate2::read::ZlibDecoder;
 
     use super::*;
 
@@ -1457,14 +1464,149 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         format!("{MIXED}{more}```\n{tall}```\n")
     }
 
+    const HOLE: [u8; 4] = [0xAB, 0xCD, 0xEF, 0x01];
+
+    #[derive(Default)]
+    struct Screen {
+        images: HashMap<u32, (u32, u32, Vec<u8>)>,
+        placed: HashMap<(u32, u32), Placement>,
+    }
+
+    impl Screen {
+        fn apply(&mut self, sent: &str) {
+            for p in placements(sent) {
+                self.placed.remove(&(p.id, p.p));
+            }
+            let mut loading: Option<(u32, u32, u32, String)> = None;
+            let mut moves = placements(sent).into_iter();
+            for part in sent.split("\x1b_G").skip(1) {
+                let command = part.split("\x1b\\").next().unwrap();
+                let (keys, payload) = command.split_once(';').unwrap_or((command, ""));
+                let f = fields(command);
+                if keys.starts_with("a=t,") {
+                    loading = Some((f["i"] as u32, f["s"] as u32, f["v"] as u32, String::new()));
+                }
+                if keys.starts_with("a=t,") || keys.starts_with("m=") {
+                    loading.as_mut().unwrap().3.push_str(payload);
+                    if f["m"] == 0 {
+                        let (id, w, h, packed) = loading.take().unwrap();
+                        let mut rgba = Vec::new();
+                        ZlibDecoder::new(&STANDARD.decode(packed).unwrap()[..])
+                            .read_to_end(&mut rgba)
+                            .unwrap();
+                        assert_eq!(rgba.len() as u32, w * h * 4);
+                        self.images.insert(id, (w, h, rgba));
+                        self.placed.retain(|(i, _), _| *i != id);
+                    }
+                } else if keys.starts_with("a=p,") && keys.contains(",x=") {
+                    let p = moves.next().unwrap();
+                    self.placed.insert((p.id, p.p), p);
+                } else if keys.starts_with("a=d,") {
+                    let id = f["i"] as u32;
+                    if keys.contains("d=I") {
+                        assert!(self.images.remove(&id).is_some());
+                    }
+                    let part = f.get("p").map(|p| *p as u32);
+                    self.placed
+                        .retain(|(i, p), _| *i != id || part.is_some_and(|part| part != *p));
+                }
+            }
+        }
+
+        fn layer(&self, z: i32, w: u32, h: u32) -> Vec<u8> {
+            let mut out = HOLE.repeat((w * h) as usize);
+            let blank = HOLE.repeat(w as usize);
+            for p in self.placed.values().filter(|p| p.z == z) {
+                let (iw, ih, rgba) = &self.images[&p.id];
+                let [sx, sy, sw, sh] = p.src;
+                assert!(sx + sw <= *iw && sy + sh <= *ih, "{p:?} of {iw}x{ih}");
+                assert!(p.px + sw <= w && p.py + sh <= h, "{p:?} on {w}x{h}");
+                for row in 0..sh {
+                    let from = (((sy + row) * iw + sx) * 4) as usize;
+                    let to = (((p.py + row) * w + p.px) * 4) as usize;
+                    let n = (sw * 4) as usize;
+                    assert!(out[to..to + n] == blank[..n], "{p:?} overlaps another");
+                    out[to..to + n].copy_from_slice(&rgba[from..from + n]);
+                }
+            }
+            out
+        }
+    }
+
+    fn direct(v: &mut Viewer) -> Vec<u8> {
+        let (w, h, dx) = (v.width(), v.area_h(), v.shift());
+        let mut canvas = Canvas::new(v.laid.width, h, v.scroll as i32, v.theme.bg);
+        v.layout.draw(&mut v.fonts, &mut canvas);
+        let mut out = HOLE.repeat((w * h) as usize);
+        stamp(&mut out, (w as i32, h as i32), &canvas, dx, 0);
+        out
+    }
+
+    fn stamp(out: &mut [u8], (w, h): (i32, i32), canvas: &Canvas, x: i32, y: i32) {
+        let (first, end) = ((-x).max(0), canvas.w.min(w - x));
+        for row in (-y).max(0)..canvas.h.min(h - y) {
+            if end > first {
+                let from = ((row * canvas.w + first) * 4) as usize;
+                let to = (((y + row) * w + x + first) * 4) as usize;
+                let n = ((end - first) * 4) as usize;
+                out[to..to + n].copy_from_slice(&canvas.data[from..from + n]);
+            }
+        }
+    }
+
+    fn direct_code(v: &mut Viewer) -> Vec<u8> {
+        let (w, h, dx, top) = (v.width(), v.area_h(), v.shift(), v.scroll as i32);
+        let mut out = HOLE.repeat((w * h) as usize);
+        for i in 0..v.layout.scrollers.len() {
+            let s = &v.layout.scrollers[i];
+            let off = v.sideways.get(&s.key).copied().unwrap_or(0.0);
+            let (x, y, bar_y) = (s.x as i32 + dx, s.y as i32 - top, s.bar_y as i32 - top);
+            let window = (s.w as u32).min(s.content_w as u32 - off as u32);
+            let mut thumb = Canvas::new(s.thumb_w() as u32, s.bar as u32, 0, None);
+            s.draw_thumb(&mut thumb, 0.0, 0.0);
+            let thumb_x = x + s.thumb_x(off) as i32;
+            let mut text = Canvas::new(window, s.h as u32, 0, None);
+            v.layout
+                .draw_scroller(i, &mut v.fonts, &mut text, off as u32);
+            stamp(&mut out, (w as i32, h as i32), &text, x, y);
+            stamp(&mut out, (w as i32, h as i32), &thumb, thumb_x, bar_y);
+        }
+        out
+    }
+
+    fn shows_the_page(v: &mut Viewer, screen: &mut Screen, step: &str) -> String {
+        v.frame();
+        let sent = sent(v);
+        screen.apply(&sent);
+        let (w, h) = (v.width(), v.area_h());
+        for (z, want) in [(0, direct(v)), (1, direct_code(v))] {
+            let got = screen.layer(z, w, h);
+            if got != want {
+                let at = got.chunks(4).zip(want.chunks(4)).position(|(a, b)| a != b);
+                let at = at.map(|i| (i as u32 % w, i as u32 / w));
+                panic!("{step}: layer {z} differs at {at:?}");
+            }
+        }
+        sent
+    }
+
+    fn settled(v: &mut Viewer) {
+        v.relayout_at = Some(Instant::now());
+        v.settle();
+    }
+
     #[test]
     fn a_short_page_is_redrawn_to_the_height_of_a_taller_pane() {
         let mut v = viewer((Source::Stdin, "Short.".into()), pane(100, 30));
-        v.frame();
-        assert_eq!(sizes(&sent(&mut v)), [(1000, 512), (1000, 68)]);
+        let screen = &mut Screen::default();
+        let first = shows_the_page(&mut v, screen, "first frame");
+        assert_eq!(sizes(&first), [(1000, 512), (1000, 68)]);
         v.resize(pane(100, 40));
-        v.frame();
-        assert_eq!(sizes(&sent(&mut v)), [(1000, 268)]);
+        let taller = shows_the_page(&mut v, screen, "taller");
+        assert_eq!(sizes(&taller), [(1000, 268)]);
+        v.resize(pane(100, 12));
+        let shorter = shows_the_page(&mut v, screen, "shorter");
+        assert_eq!(sizes(&shorter), [(1000, 220)]);
     }
 
     #[test]
@@ -1860,5 +2002,104 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         assert!(v.layout.height > height + 40.0);
         assert_eq!(v.scroll, at);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn walk(v: &mut Viewer, path: &Path, src: &str) {
+        let screen = &mut Screen::default();
+        shows_the_page(v, screen, "first frame");
+        for to in [137.0, 600.0, 2901.0, f32::MAX, 0.0, 333.0] {
+            v.set_scroll(to);
+            shows_the_page(v, screen, &format!("scrolled to {to}"));
+        }
+        for (cols, rows) in [(100, 44), (100, 21), (83, 21), (131, 30), (100, 30)] {
+            v.resize(pane(cols, rows));
+            shows_the_page(v, screen, &format!("resized to {cols}x{rows}"));
+            settled(v);
+            shows_the_page(v, screen, &format!("settled at {cols}x{rows}"));
+        }
+        for key in ['w', '+', '+', '0', 'w', 'G', 'g'] {
+            assert!(v.handle(Event::Char(key)));
+            settled(v);
+            shows_the_page(v, screen, &format!("pressed {key}"));
+        }
+        v.set_scroll(450.0);
+        shows_the_page(v, screen, "scrolled to 450");
+        while v.prefetch(true) {}
+        v.set_scroll(f32::MAX);
+        shows_the_page(v, screen, "the end, after prefetching");
+        while v.prefetch(true) {}
+        v.set_scroll(450.0);
+        shows_the_page(v, screen, "back at 450");
+        let edited = src.replacen("- two", "- two and more\n- three", 1);
+        for (text, step) in [(&edited[..], "edited"), (src, "edit undone")] {
+            std::fs::write(path, text).unwrap();
+            v.reload();
+            shows_the_page(v, screen, step);
+            assert!(v.handle(Event::Esc));
+            shows_the_page(v, screen, &format!("{step}, marks cleared"));
+        }
+    }
+
+    #[test]
+    fn the_screen_shows_what_drawing_the_page_directly_would() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-walk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let tall: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let src = format!("{}```\n{tall}```\n\n{}", "Same.\n\n".repeat(6), mixed());
+        for width in ["full", "fixed"] {
+            std::fs::write(&path, &src).unwrap();
+            let read = read_source(Some(&path)).unwrap();
+            let config = Config::parse(&format!("animate = false\nwidth = {width}"));
+            let doc = doc::parse(&read.1);
+            let mut v = Viewer::new(
+                Tty::fake(),
+                pane(100, 30),
+                Replies::default(),
+                config,
+                read,
+                doc,
+                None,
+            );
+            v.relayout();
+            walk(&mut v, &path, &src);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_screen_shows_wide_code_as_drawing_it_directly_would() {
+        let line = |n: usize| (0..n).map(|i| format!("word{i} ")).collect::<String>();
+        let twin = format!("```\n{}\n```\n\n", line(60));
+        let tall: String = (0..40).map(|i| format!("{i} {}\n", line(40))).collect();
+        let src = format!(
+            "{twin}Between.\n\n{twin}```\n{}\n```\n\n```\n{tall}```\n",
+            line(900)
+        );
+        let mut v = viewer((Source::Stdin, src), pane(100, 30));
+        assert_eq!(v.layout.scrollers.len(), 4);
+        let screen = &mut Screen::default();
+        shows_the_page(&mut v, screen, "first frame");
+        for (i, by) in [(2, 150.0), (2, 2500.0), (0, 90.0), (2, f32::MAX), (3, 77.0)] {
+            v.scroll_code(i, by);
+            shows_the_page(&mut v, screen, &format!("code {i} moved {by}"));
+        }
+        for to in [61.0, 400.0, f32::MAX, 213.0] {
+            v.set_scroll(to);
+            shows_the_page(&mut v, screen, &format!("scrolled to {to}"));
+            v.scroll_code(3, 333.0);
+            shows_the_page(&mut v, screen, &format!("code moved at {to}"));
+        }
+        for (cols, rows) in [(71, 30), (140, 22)] {
+            v.resize(pane(cols, rows));
+            shows_the_page(&mut v, screen, &format!("resized to {cols}x{rows}"));
+            settled(&mut v);
+            shows_the_page(&mut v, screen, &format!("settled at {cols}x{rows}"));
+        }
+        for key in ['+', 'w', '0'] {
+            assert!(v.handle(Event::Char(key)));
+            settled(&mut v);
+            shows_the_page(&mut v, screen, &format!("pressed {key}"));
+        }
     }
 }
