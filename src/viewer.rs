@@ -1133,8 +1133,22 @@ impl Viewer {
 
     fn rezoom(&mut self, z: f32) {
         self.zoom = z.clamp(0.4, 4.0);
-        self.relayout();
+        self.relayout_at = Some(Instant::now());
         self.flash(format!("zoom {:.0}%", self.zoom * 100.0));
+    }
+
+    fn settle(&mut self) {
+        if self.relayout_at.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        self.relayout_at = None;
+        let now = Laid {
+            width: self.width(),
+            base: self.base(),
+        };
+        if self.laid != now {
+            self.resized();
+        }
     }
 
     fn event_loop(&mut self) -> io::Result<()> {
@@ -1196,16 +1210,7 @@ impl Viewer {
             if size != self.size {
                 self.resize(size);
             }
-            if self.relayout_at.is_some_and(|t| Instant::now() >= t) {
-                self.relayout_at = None;
-                let now = Laid {
-                    width: self.width(),
-                    base: self.base(),
-                };
-                if self.laid != now {
-                    self.resized();
-                }
-            }
+            self.settle();
             if last_poll.elapsed() >= POLL {
                 last_poll = Instant::now();
                 self.poll_files();
@@ -1489,6 +1494,24 @@ mod tests {
         let live: Vec<Option<u32>> = visible.iter().map(|t| together.tiles.get(*t)).collect();
         assert_eq!(sent.len(), 4);
         assert_eq!(live, sent);
+    }
+
+    #[test]
+    fn zoom_presses_handled_together_lay_out_once() {
+        let mut v = viewer((Source::Stdin, paragraphs(40).join("\n\n")), pane(100, 30));
+        let (layouts, base) = (v.outline.generation, v.laid.base);
+        for _ in 0..3 {
+            assert!(v.handle(Event::Char('+')));
+        }
+        assert_eq!((v.outline.generation, v.laid.base), (layouts, base));
+        v.settle();
+        assert_eq!(v.outline.generation, layouts + 1);
+        assert!(v.laid.base == v.base() && v.laid.base > base * 1.3);
+        for _ in 0..2 {
+            assert!(v.handle(Event::Char('0')));
+            v.settle();
+            assert_eq!((v.outline.generation, v.laid.base), (layouts + 2, base));
+        }
     }
 
     #[test]

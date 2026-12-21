@@ -612,14 +612,13 @@ impl<'a> Ctx<'a> {
             }
         }
         let mut hasher = DefaultHasher::new();
-        (metrics.font_size.to_bits(), metrics.line_height.to_bits()).hash(&mut hasher);
         align.map(|a| std::mem::discriminant(&a)).hash(&mut hasher);
         defaults.hash(&mut hasher);
         pieces.hash(&mut hasher);
         let key = hasher.finish();
         if let Some(mut buf) = self.spare.get_mut(&key).and_then(Vec::pop) {
             *self.reused = true;
-            buf.set_size(w, None);
+            buf.set_metrics_and_size(metrics, w, None);
             buf.shape_until_scroll(self.fs, false);
             return Shaped { key, buf };
         }
@@ -1875,11 +1874,10 @@ mod tests {
 
     #[test]
     fn a_layout_from_recycled_buffers_matches_a_cold_one() {
-        let theme = crate::theme::Config::parse("").theme(None, None);
-        let full = |src: &str, fonts: &mut Fonts, width: u32| {
+        let full = |src: &str, fonts: &mut Fonts, theme: Theme, (width, base): (u32, f32)| {
             let doc = crate::doc::parse(src);
             let dir = Path::new(".");
-            layout(&doc, fonts, &mut ImageCache::new(), dir, theme, width, 20.0)
+            layout(&doc, fonts, &mut ImageCache::new(), dir, theme, width, base)
         };
         let pixels = |layout: &Layout, fonts: &mut Fonts, width: u32| {
             let mut page = Canvas::new(width, layout.height.ceil() as u32, 0, None);
@@ -1894,28 +1892,37 @@ mod tests {
             "wide ".repeat(400)
         );
         let edited = src.replacen("## Lists", "## Lists and more", 1) + "\nA closing line.\n";
-        let cases = [
-            (&src, 1400, &src, 700),
-            (&src, 700, &src, 1400),
-            (&src, 900, &src, 900),
-            (&src, 900, &edited, 900),
-            (&src, 1400, &edited, 700),
+        let zooms = [
+            (&src, (900, 20.0), &src, (900, 26.0)),
+            (&src, (900, 26.0), &src, (700, 17.5)),
         ];
-        for (old, from, new, to) in cases {
-            let mut fonts = Fonts::load(None, None, None);
-            let before = full(old, &mut fonts, from);
+        let widths = [
+            (&src, (1400, 20.0), &src, (700, 20.0)),
+            (&src, (700, 20.0), &src, (1400, 20.0)),
+            (&src, (900, 20.0), &src, (900, 20.0)),
+            (&src, (900, 20.0), &edited, (900, 20.0)),
+            (&src, (1400, 20.0), &edited, (700, 20.0)),
+        ];
+        let plain = widths.iter().chain(&zooms).map(|case| ("", *case));
+        let serif = zooms.iter().map(|case| ("theme = claude-light", *case));
+        for (config, (old, from, new, to)) in plain.chain(serif) {
+            let config = crate::theme::Config::parse(config);
+            let theme = config.theme(None, None);
+            let mut fonts = config.fonts();
+            let before = full(old, &mut fonts, theme, from);
             assert!(!fonts.reused);
             fonts.recycle(before);
-            let warm = full(new, &mut fonts, to);
-            assert!(fonts.reused && fonts.spare.is_empty());
-            let mut fresh = Fonts::load(None, None, None);
-            let cold = full(new, &mut fresh, to);
+            let warm = full(new, &mut fonts, theme, to);
+            assert!(fonts.reused && fonts.spare.is_empty(), "{from:?} to {to:?}");
+            let mut fresh = config.fonts();
+            let cold = full(new, &mut fresh, theme, to);
             assert!(!fresh.reused);
-            assert_eq!(warm.height, cold.height, "{from} to {to}");
-            assert_eq!(warm.tops, cold.tops, "{from} to {to}");
+            assert_eq!(warm.height, cold.height, "{from:?} to {to:?}");
+            assert_eq!(warm.tops, cold.tops, "{from:?} to {to:?}");
             assert_eq!(warm.text_rows(None), cold.text_rows(None));
-            let (warm, cold) = (pixels(&warm, &mut fonts, to), pixels(&cold, &mut fresh, to));
-            assert!(warm == cold, "pixels differ, {from} to {to}");
+            let warm = pixels(&warm, &mut fonts, to.0);
+            let cold = pixels(&cold, &mut fresh, to.0);
+            assert!(warm == cold, "pixels differ, {from:?} to {to:?}");
             assert!(warm.0.iter().any(|b| *b != 0) && warm.1.iter().any(|b| *b != 0));
         }
     }
