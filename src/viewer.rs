@@ -514,25 +514,50 @@ impl Viewer {
             .position(|s| s.y + s.h > top && s.y < bot)
     }
 
-    fn ensure_tile(&mut self, t: u32) -> u32 {
-        if let Some(id) = self.tiles.get(t) {
-            return id;
+    fn upload(&mut self, tiles: &[u32]) {
+        let (w, doc_h) = (self.laid.width, self.doc_h());
+        let drawn: Vec<(u32, u32, Canvas)> = tiles
+            .iter()
+            .map(|&t| {
+                let top = t * TILE;
+                let h = TILE.min(doc_h - top);
+                let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
+                self.layout.draw(&mut self.fonts, &mut canvas);
+                (t, h, canvas)
+            })
+            .collect();
+        let Some((first, rest)) = drawn.split_first() else {
+            return;
+        };
+        let cache = &self.tiles;
+        let pack = |(t, h, canvas): &(u32, u32, Canvas)| {
+            let mut hasher = DefaultHasher::new();
+            (w, h, &canvas.data).hash(&mut hasher);
+            let hash = hasher.finish();
+            let packed = (!cache.unchanged(*t, hash)).then(|| kitty::pack(&canvas.data));
+            (hash, packed)
+        };
+        let packed = std::thread::scope(|s| {
+            let workers: Vec<_> = rest
+                .iter()
+                .map(|tile| s.spawn(move || pack(tile)))
+                .collect();
+            let mut all = vec![pack(first)];
+            all.extend(workers.into_iter().map(|worker| match worker.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }));
+            all
+        });
+        for ((t, h, canvas), (hash, packed)) in drawn.iter().zip(packed) {
+            if self.tiles.reuse(*t, hash).is_some() {
+                continue;
+            }
+            let id = self.ids.alloc();
+            let packed = packed.unwrap_or_else(|| kitty::pack(&canvas.data));
+            kitty::transmit_packed(&mut self.out, id, w, *h, &packed);
+            self.tiles.insert(*t, id, hash);
         }
-        let w = self.laid.width;
-        let top = t * TILE;
-        let h = TILE.min(self.doc_h() - top);
-        let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
-        self.layout.draw(&mut self.fonts, &mut canvas);
-        let mut hasher = DefaultHasher::new();
-        (w, h, &canvas.data).hash(&mut hasher);
-        let hash = hasher.finish();
-        if let Some(id) = self.tiles.reuse(t, hash) {
-            return id;
-        }
-        let id = self.ids.alloc();
-        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.tiles.insert(t, id, hash);
-        id
     }
 
     /// How far the current layout must move right to sit centred in the pane.
@@ -556,11 +581,14 @@ impl Viewer {
         let (px, sx) = (dx.max(0) as u32, (-dx).max(0) as u32);
         let sw = self.laid.width.saturating_sub(sx).min(self.width() - px);
         let mut now = HashSet::new();
+        let missing: Vec<u32> = (self.visible())
+            .filter(|&t| !self.tiles.contains(t) && !self.tiles.refused(t))
+            .collect();
+        self.upload(&missing);
         for t in self.visible() {
-            if self.tiles.refused(t) {
+            let Some(id) = self.tiles.get(t) else {
                 continue;
-            }
-            let id = self.ensure_tile(t);
+            };
             let tile_top = t * TILE;
             let vis_top = top.max(tile_top);
             let vis_bot = (top + area).min(tile_top + TILE).min(self.doc_h());
@@ -675,7 +703,7 @@ impl Viewer {
         };
         let fetched = next.filter(|_| idle);
         if let Some(t) = fetched {
-            self.ensure_tile(t);
+            self.upload(&[t]);
         }
         self.flush();
         evicted || fetched.is_some()
@@ -1442,6 +1470,25 @@ mod tests {
         assert!(v.prefetch(true));
         assert!(v.tiles.contains(10) && !v.tiles.contains(14));
         assert_eq!(transmits(&sent(&mut v)).len(), 2);
+    }
+
+    #[test]
+    fn tiles_uploaded_together_match_tiles_uploaded_one_at_a_time() {
+        let src = paragraphs(80).join("\n\n");
+        let mut together = viewer((Source::Stdin, src.clone()), pane(100, 80));
+        let mut apart = viewer((Source::Stdin, src), pane(100, 80));
+        let visible: Vec<u32> = together.visible().collect();
+        assert_eq!(visible, [0, 1, 2, 3]);
+        together.upload(&visible);
+        for t in &visible {
+            apart.upload(&[*t]);
+        }
+        assert!(together.out == apart.out);
+        let sent = String::from_utf8_lossy(&together.out).into_owned();
+        let sent: Vec<Option<u32>> = transmits(&sent).iter().map(|t| Some(t.id)).collect();
+        let live: Vec<Option<u32>> = visible.iter().map(|t| together.tiles.get(*t)).collect();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(live, sent);
     }
 
     #[test]

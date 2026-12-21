@@ -8,11 +8,18 @@ use flate2::write::ZlibEncoder;
 const CHUNK: usize = 4096;
 
 /// Transmits straight RGBA pixels as image `id`, zlib-compressed, without displaying it.
-pub fn transmit(out: &mut Vec<u8>, id: u32, w: u32, h: u32, rgba: &[u8]) {
+pub fn pack(rgba: &[u8]) -> String {
     let mut z = ZlibEncoder::new(Vec::with_capacity(rgba.len() / 8), Compression::fast());
     z.write_all(rgba).unwrap();
-    let b64 = STANDARD.encode(z.finish().unwrap());
-    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(CHUNK).collect();
+    STANDARD.encode(z.finish().unwrap())
+}
+
+pub fn transmit(out: &mut Vec<u8>, id: u32, w: u32, h: u32, rgba: &[u8]) {
+    transmit_packed(out, id, w, h, &pack(rgba));
+}
+
+pub fn transmit_packed(out: &mut Vec<u8>, id: u32, w: u32, h: u32, packed: &str) {
+    let chunks: Vec<&[u8]> = packed.as_bytes().chunks(CHUNK).collect();
     for (i, chunk) in chunks.iter().enumerate() {
         let more = (i + 1 < chunks.len()) as u8;
         if i == 0 {

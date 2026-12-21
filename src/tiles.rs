@@ -91,6 +91,11 @@ impl Tiles {
         self.losses = Losses::default();
     }
 
+    pub fn unchanged(&self, t: u32, hash: u64) -> bool {
+        let old = self.retired.get(&t);
+        old.is_some_and(|id| self.hashes.get(id) == Some(&hash))
+    }
+
     pub fn reuse(&mut self, t: u32, hash: u64) -> Option<u32> {
         let old = self.retired.remove(&t)?;
         if self.hashes.get(&old) == Some(&hash) {
