@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,11 +18,12 @@ use crate::reveal::{Reveal, Segment};
 use crate::rex::{self, Control, Resume};
 use crate::term::{self, Event, Replies, Size, Tty};
 use crate::theme::{Config, Theme};
-use crate::tiles::{Ids, Piece, Pieces, Tiles};
+use crate::tiles::{Ids, Tiles};
 use crate::watch::Watch;
 
 const TILE: u32 = 512;
 const CODE_W: u32 = 2048;
+const KEPT_VIEWS: u64 = 9;
 const POLL: Duration = Duration::from_millis(250);
 /// Frame interval while text types in.
 const FRAME: Duration = Duration::from_millis(16);
@@ -42,6 +44,38 @@ pub struct Opts {
 struct Laid {
     width: u32,
     base: f32,
+}
+
+#[derive(Hash)]
+enum Piece {
+    Text { row: u32, col: u32 },
+    Thumb { w: u32 },
+}
+
+fn piece(code: u64, piece: Piece) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (code, piece).hash(&mut hasher);
+    hasher.finish()
+}
+
+struct Strip {
+    top: u32,
+    h: u32,
+    key: Option<u64>,
+}
+
+fn cut(cuts: &[f32], doc_h: u32) -> Vec<Strip> {
+    let starts = cuts.iter().skip(1).map(|at| *at as u32);
+    let mut strips = Vec::new();
+    let mut top = 0;
+    for edge in starts.chain([doc_h]) {
+        while top < edge.min(doc_h) {
+            let h = TILE.min(edge.min(doc_h) - top);
+            strips.push(Strip { top, h, key: None });
+            top += h;
+        }
+    }
+    strips
 }
 
 enum Source {
@@ -70,9 +104,10 @@ struct Viewer {
     scroll: f32,
     scrolled_down: bool,
     tiles: Tiles,
+    strips: Vec<Strip>,
     /// Images of wide code blocks by (scroller key, chunk), the ones placed,
     /// and each block's sideways offset.
-    pieces: Pieces,
+    sideways: HashMap<u64, f32>,
     ids: Ids,
     /// Width and base size the current layout was made for.
     laid: Laid,
@@ -198,7 +233,8 @@ impl Viewer {
             scroll: 0.0,
             scrolled_down: true,
             tiles: Tiles::default(),
-            pieces: Pieces::default(),
+            strips: Vec::new(),
+            sideways: HashMap::new(),
             ids: Ids::new(first_id + 2),
             laid: Laid {
                 width: 0,
@@ -298,7 +334,7 @@ impl Viewer {
     fn relayout(&mut self) {
         let anchor = self.layout.anchor(self.scroll);
         self.fonts.recycle(std::mem::take(&mut self.layout));
-        self.tiles.retire();
+        self.tiles.relaid();
         self.reveal = None;
         let dir = self.dir();
         let (base, width) = (self.base(), self.width());
@@ -315,6 +351,7 @@ impl Viewer {
         self.fonts.trim();
         self.layout
             .set_marks(&self.changes, self.theme.link, self.theme.alerts.caution);
+        self.strips = cut(&self.layout.cuts, self.doc_h());
         self.prune_scrollers();
         self.outline.generation += 1;
         self.outline.title = self.name();
@@ -331,7 +368,7 @@ impl Viewer {
         let doc_h = self.doc_h();
         self.size = size;
         if self.doc_h() != doc_h {
-            self.tiles.retire();
+            self.strips = cut(&self.layout.cuts, self.doc_h());
         }
         self.scroll = self.scroll.min(self.max_scroll());
         self.dirty = true;
@@ -392,26 +429,29 @@ impl Viewer {
     }
 
     /// Places the visible part of each wide code block's image at its offset.
-    fn place_scrollers(&mut self, dx: i32) {
+    fn place_scrollers(&mut self, dx: i32, shown: &mut HashMap<u32, u32>) {
         let (top, area) = (self.scroll as u32, self.area_h());
         let cell = (self.size.cw as u32, self.size.ch as u32);
         let width = self.width() as i32;
-        let mut now = HashSet::new();
+        let mut place = |out: &mut Vec<u8>, id: u32, px: u32, py: u32, src: [u32; 4]| {
+            let n = shown.entry(id).or_insert(0);
+            *n += 1;
+            kitty::place(out, id, *n, px, py, cell, src, 1);
+        };
         for i in 0..self.layout.scrollers.len() {
             let s = &self.layout.scrollers[i];
             let (key, sy, sh, cw) = (s.key, s.y as u32, s.h as u32, s.content_w as i32);
             let vis_top = top.max(sy);
             let vis_bot = (top + area).min(sy + sh);
-            let off = self.pieces.offset(key);
+            let off = self.sideways.get(&key).copied().unwrap_or(0.0);
             let (by, bh, tw) = (s.bar_y as u32, s.bar as u32, s.thumb_w() as u32);
             let tx = s.x as i32 + dx + s.thumb_x(off) as i32;
             let (b_top, b_bot) = (top.max(by), (top + area).min(by + bh));
-            let thumb = Piece::Thumb { w: tw };
-            if b_bot > b_top && tx >= 0 && !self.pieces.refused(key, thumb) {
-                let id = self.ensure_thumb(i);
+            let thumb = piece(key, Piece::Thumb { w: tw });
+            if b_bot > b_top && tx >= 0 && !self.tiles.refused(thumb) {
+                let id = self.ensure_thumb(i, thumb);
                 let src = [0, b_top - by, tw, b_bot - b_top];
-                kitty::place(&mut self.out, id, 1, tx as u32, b_top - top, cell, src, 1);
-                now.insert(id);
+                place(&mut self.out, id, tx as u32, b_top - top, src);
             }
             let s = &self.layout.scrollers[i];
             let mut x0 = s.x as i32 + dx;
@@ -431,67 +471,63 @@ impl Viewer {
                 let c_top = sy + row * TILE;
                 let (y0, y1) = (vis_top.max(c_top), vis_bot.min(c_top + TILE));
                 for col in sx / CODE_W..=(sx + w - 1) / CODE_W {
-                    if self.pieces.refused(key, Piece::Text { row, col }) {
+                    let text = piece(key, Piece::Text { row, col });
+                    if self.tiles.refused(text) {
                         continue;
                     }
-                    let id = self.ensure_scroller(i, row, col);
+                    let id = self.ensure_scroller(i, row, col, text);
                     let c_left = col * CODE_W;
                     let (x_lo, x_hi) = (sx.max(c_left), (sx + w).min(c_left + CODE_W));
                     let src = [x_lo - c_left, y0 - c_top, x_hi - x_lo, y1 - y0];
                     let px = x0 + (x_lo - sx);
-                    kitty::place(&mut self.out, id, 1, px, y0 - top, cell, src, 1);
-                    now.insert(id);
+                    place(&mut self.out, id, px, y0 - top, src);
                 }
             }
         }
-        self.pieces.show(&mut self.out, now);
     }
 
-    fn ensure_scroller(&mut self, i: usize, row: u32, col: u32) -> u32 {
-        let s = &self.layout.scrollers[i];
-        let piece = Piece::Text { row, col };
-        if let Some(id) = self.pieces.get(s.key, piece) {
+    fn send(&mut self, key: u64, canvas: &Canvas) -> u32 {
+        let (w, h) = (canvas.w as u32, canvas.h as u32);
+        let id = self.ids.alloc();
+        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        self.tiles.insert(key, id, w as u64 * h as u64);
+        id
+    }
+
+    fn ensure_scroller(&mut self, i: usize, row: u32, col: u32, key: u64) -> u32 {
+        if let Some(id) = self.tiles.get(key) {
             return id;
         }
-        let (key, top, left) = (s.key, row * TILE, col * CODE_W);
+        let s = &self.layout.scrollers[i];
+        let (top, left) = (row * TILE, col * CODE_W);
         let w = CODE_W.min(s.content_w as u32 - left);
         let h = TILE.min(s.h as u32 - top);
         let mut canvas = Canvas::new(w, h, top as i32, None);
         self.layout
             .draw_scroller(i, &mut self.fonts, &mut canvas, left);
-        let id = self.ids.alloc();
-        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.pieces.insert(key, piece, id);
-        id
+        self.send(key, &canvas)
     }
 
-    /// Scroller `i`'s scrollbar thumb, kept with its text images.
-    fn ensure_thumb(&mut self, i: usize) -> u32 {
-        let s = &self.layout.scrollers[i];
-        let (w, h) = (s.thumb_w() as u32, s.bar as u32);
-        let (key, piece) = (s.key, Piece::Thumb { w });
-        if let Some(id) = self.pieces.get(key, piece) {
+    fn ensure_thumb(&mut self, i: usize, key: u64) -> u32 {
+        if let Some(id) = self.tiles.get(key) {
             return id;
         }
-        let mut canvas = Canvas::new(w, h, 0, None);
+        let s = &self.layout.scrollers[i];
+        let mut canvas = Canvas::new(s.thumb_w() as u32, s.bar as u32, 0, None);
         s.draw_thumb(&mut canvas, 0.0, 0.0);
-        let id = self.ids.alloc();
-        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
-        self.pieces.insert(key, piece, id);
-        id
+        self.send(key, &canvas)
     }
 
-    /// Frees code-block images the current layout no longer has.
     fn prune_scrollers(&mut self) {
         let keys: HashSet<u64> = self.layout.scrollers.iter().map(|s| s.key).collect();
-        self.pieces.prune(&mut self.out, &keys);
+        self.sideways.retain(|key, _| keys.contains(key));
     }
 
     /// Moves wide code block `i` sideways by `by` pixels.
     fn scroll_code(&mut self, i: usize, by: f32) {
         let s = &self.layout.scrollers[i];
         let max = (s.content_w - s.w).max(0.0);
-        let off = self.pieces.offset_mut(s.key);
+        let off = self.sideways.entry(s.key).or_insert(0.0);
         let new = (*off + by).clamp(0.0, max).round();
         if new != *off {
             *off = new;
@@ -514,50 +550,20 @@ impl Viewer {
             .position(|s| s.y + s.h > top && s.y < bot)
     }
 
-    fn upload(&mut self, tiles: &[u32]) {
-        let (w, doc_h) = (self.laid.width, self.doc_h());
-        let drawn: Vec<(u32, u32, Canvas)> = tiles
-            .iter()
-            .map(|&t| {
-                let top = t * TILE;
-                let h = TILE.min(doc_h - top);
-                let mut canvas = Canvas::new(w, h, top as i32, self.theme.bg);
-                self.layout.draw(&mut self.fonts, &mut canvas);
-                (t, h, canvas)
-            })
-            .collect();
-        let Some((first, rest)) = drawn.split_first() else {
-            return;
-        };
-        let cache = &self.tiles;
-        let pack = |(t, h, canvas): &(u32, u32, Canvas)| {
-            let mut hasher = DefaultHasher::new();
-            (w, h, &canvas.data).hash(&mut hasher);
-            let hash = hasher.finish();
-            let packed = (!cache.unchanged(*t, hash)).then(|| kitty::pack(&canvas.data));
-            (hash, packed)
-        };
-        let packed = std::thread::scope(|s| {
-            let workers: Vec<_> = rest
-                .iter()
-                .map(|tile| s.spawn(move || pack(tile)))
-                .collect();
-            let mut all = vec![pack(first)];
-            all.extend(workers.into_iter().map(|worker| match worker.join() {
-                Ok(done) => done,
-                Err(panic) => std::panic::resume_unwind(panic),
-            }));
-            all
-        });
-        for ((t, h, canvas), (hash, packed)) in drawn.iter().zip(packed) {
-            if self.tiles.reuse(*t, hash).is_some() {
-                continue;
-            }
-            let id = self.ids.alloc();
-            let packed = packed.unwrap_or_else(|| kitty::pack(&canvas.data));
-            kitty::transmit_packed(&mut self.out, id, w, *h, &packed);
-            self.tiles.insert(*t, id, hash);
-        }
+    fn key(&mut self, i: usize) -> u64 {
+        let strip = &self.strips[i];
+        let (w, bg) = (self.laid.width, self.theme.bg);
+        let key = (strip.key).unwrap_or_else(|| self.layout.key(strip.top, strip.h, w, bg));
+        self.strips[i].key = Some(key);
+        key
+    }
+
+    fn upload(&mut self, i: usize) -> u32 {
+        let key = self.key(i);
+        let Strip { top, h, .. } = self.strips[i];
+        let mut canvas = Canvas::new(self.laid.width, h, top as i32, self.theme.bg);
+        self.layout.draw(&mut self.fonts, &mut canvas);
+        self.send(key, &canvas)
     }
 
     /// How far the current layout must move right to sit centred in the pane.
@@ -566,9 +572,14 @@ impl Viewer {
         ((self.width() as f32 - col) / 2.0).max(0.0).round() as i32 - left as i32
     }
 
-    fn visible(&self) -> std::ops::RangeInclusive<u32> {
+    fn span(&self, top: u32, bottom: u32) -> Range<usize> {
+        let first = self.strips.partition_point(|s| s.top + s.h <= top);
+        first..self.strips.partition_point(|s| s.top < bottom)
+    }
+
+    fn visible(&self) -> Range<usize> {
         let top = self.scroll as u32;
-        top / TILE..=(top + self.area_h() - 1).min(self.doc_h() - 1) / TILE
+        self.span(top, top + self.area_h())
     }
 
     fn frame(&mut self) {
@@ -580,18 +591,19 @@ impl Viewer {
         let dx = self.shift();
         let (px, sx) = (dx.max(0) as u32, (-dx).max(0) as u32);
         let sw = self.laid.width.saturating_sub(sx).min(self.width() - px);
-        let mut now = HashSet::new();
-        let missing: Vec<u32> = (self.visible())
-            .filter(|&t| !self.tiles.contains(t) && !self.tiles.refused(t))
-            .collect();
-        self.upload(&missing);
-        for t in self.visible() {
-            let Some(id) = self.tiles.get(t) else {
-                continue;
+        let visible: Vec<(usize, u64)> = (self.visible()).map(|i| (i, self.key(i))).collect();
+        let mut shown: HashMap<u32, u32> = HashMap::new();
+        for (i, key) in visible {
+            let id = match self.tiles.get(key) {
+                Some(id) => id,
+                None if self.tiles.refused(key) => continue,
+                None => self.upload(i),
             };
-            let tile_top = t * TILE;
+            let Strip {
+                top: tile_top, h, ..
+            } = self.strips[i];
             let vis_top = top.max(tile_top);
-            let vis_bot = (top + area).min(tile_top + TILE).min(self.doc_h());
+            let vis_bot = (top + area).min(tile_top + h);
             if vis_bot <= vis_top || sw == 0 {
                 continue;
             }
@@ -604,7 +616,6 @@ impl Viewer {
                     cut: None,
                 }],
             };
-            let mut n = 0;
             for s in segments {
                 let w = match s.cut {
                     Some(cut) => ((cut - sx as f32).max(0.0) as u32).min(sw),
@@ -613,18 +624,14 @@ impl Viewer {
                 if w == 0 || s.bottom <= s.top {
                     continue;
                 }
-                n += 1;
+                let n = shown.entry(id).or_insert(0);
+                *n += 1;
                 let src = [sx, s.top - tile_top, w, s.bottom - s.top];
-                kitty::place(&mut self.out, id, n, px, s.top - top, cell, src, 0);
+                kitty::place(&mut self.out, id, *n, px, s.top - top, cell, src, 0);
             }
-            for p in n + 1..=self.tiles.set_parts(t, n) {
-                kitty::unplace_part(&mut self.out, id, p);
-            }
-            now.insert(t);
         }
-        self.tiles.show(&mut self.out, now);
-        self.place_scrollers(dx);
-        self.tiles.free_stale(&mut self.out);
+        self.place_scrollers(dx, &mut shown);
+        self.tiles.show(&mut self.out, shown);
         let geom = outline::Geom {
             width: self.width(),
             area_h: area,
@@ -684,29 +691,34 @@ impl Viewer {
 
     /// Uploads one tile near the viewport, or evicts far ones. Returns true if it did work.
     fn prefetch(&mut self, idle: bool) -> bool {
-        let area = self.area_h();
-        let n = self.doc_h().div_ceil(TILE);
-        let (top, doc_h) = (self.scroll as u32, self.doc_h());
-        let near = |d: u32| {
-            (top.saturating_sub(d) / TILE)..=((top + area + d).min(doc_h - 1) / TILE).min(n - 1)
-        };
-        let far = near(area * 4);
-        let evicted = self.tiles.evict(&mut self.out, &far);
-        let want = near(area * 2);
-        let missing = |t: &u32| !self.tiles.contains(*t) && !self.tiles.refused(*t);
-        let below = (*self.visible().end()..=*want.end()).find(missing);
-        let above = (*want.start()..*self.visible().start()).rev().find(missing);
+        let (top, area) = (self.scroll as u32, self.area_h());
+        let since = self.tiles.now();
+        let visible = self.visible();
+        let (mut above, mut below) = (None, None);
+        for i in self.span(top.saturating_sub(area * 2), top + area * 3) {
+            let key = self.key(i);
+            if self.tiles.get(key).is_some() || self.tiles.refused(key) {
+                continue;
+            }
+            if i < visible.start {
+                above = Some(i);
+            } else if i >= visible.end && below.is_none() {
+                below = Some(i);
+            }
+        }
         let next = if self.scrolled_down {
             below.or(above)
         } else {
             above.or(below)
         };
         let fetched = next.filter(|_| idle);
-        if let Some(t) = fetched {
-            self.upload(&[t]);
+        if let Some(i) = fetched {
+            self.upload(i);
         }
+        let budget = KEPT_VIEWS * self.width() as u64 * area as u64;
+        let trimmed = self.tiles.trim(&mut self.out, budget, since);
         self.flush();
-        evicted || fetched.is_some()
+        trimmed || fetched.is_some()
     }
 
     fn flush(&mut self) {
@@ -925,7 +937,7 @@ impl Viewer {
             self.changes = Changes::default();
             self.layout
                 .set_marks(&self.changes, self.theme.link, self.theme.alerts.caution);
-            self.tiles.retire();
+            self.strips = cut(&self.layout.cuts, self.doc_h());
         }
     }
 
@@ -1114,7 +1126,6 @@ impl Viewer {
             // The terminal dropped a tile (Rex frees image data on ED, for one):
             // forget it so the next frame uploads it again.
             Event::ImageGone(id) if self.outline.lost(id) => {}
-            Event::ImageGone(id) if self.pieces.lost(id, Instant::now()) => {}
             Event::ImageGone(id) => self.tiles.lost(id, Instant::now()),
             _ => {}
         }
@@ -1232,7 +1243,6 @@ impl Viewer {
 
     fn shutdown(&mut self) {
         self.tiles.free_all(&mut self.out);
-        self.pieces.free_all(&mut self.out);
         self.outline.free(&mut self.out);
         rex::status_clear(&mut self.out);
         // A viewer ended by a signal (its pane or the server going away) keeps
@@ -1340,6 +1350,8 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct Placement {
         id: u32,
+        p: u32,
+        py: u32,
         row: u32,
         col: u32,
         px: u32,
@@ -1379,6 +1391,8 @@ mod tests {
                 let f = fields(part.split("\x1b\\").next().unwrap());
                 out.push(Placement {
                     id: f["i"] as u32,
+                    p: f["p"] as u32,
+                    py: (row.parse::<u32>().unwrap() - 1) * 20 + f["Y"] as u32,
                     row: row.parse().unwrap(),
                     col: col.parse().unwrap(),
                     px: (col.parse::<u32>().unwrap() - 1) * 10 + f["X"] as u32,
@@ -1397,6 +1411,50 @@ mod tests {
 
     fn sizes(sent: &str) -> Vec<(u32, u32)> {
         transmits(sent).iter().map(|t| (t.w, t.h)).collect()
+    }
+
+    fn uploads(sent: &str, w: u32) -> Vec<Transmit> {
+        let mut strips = transmits(sent);
+        strips.retain(|t| t.w == w);
+        strips
+    }
+
+    fn frees(sent: &str) -> Vec<u32> {
+        sent.split("\x1b_G")
+            .filter(|c| c.starts_with("a=d,") && c.contains("d=I,"))
+            .map(|c| fields(c.split("\x1b\\").next().unwrap())["i"] as u32)
+            .collect()
+    }
+
+    fn tiles(sent: &str) -> Vec<Placement> {
+        let mut tiles = placements(sent);
+        tiles.retain(|p| p.z == 0);
+        tiles
+    }
+
+    fn drawn(v: &mut Viewer) -> Vec<(u64, Vec<u8>)> {
+        (0..v.strips.len())
+            .map(|i| {
+                let key = v.key(i);
+                let Strip { top, h, .. } = v.strips[i];
+                let mut canvas = Canvas::new(v.laid.width, h, top as i32, v.theme.bg);
+                v.layout.draw(&mut v.fonts, &mut canvas);
+                (key, canvas.data)
+            })
+            .collect()
+    }
+
+    const MIXED: &str = "# Title\n\nA paragraph with `code`, a [link](x.md) and *emphasis* \
+that runs long enough to wrap onto a second line in a narrow pane.\n\n\
+- one\n- two\n  - nested\n\n> A quote.\n\n```rust\nfn main() { let x = 1; }\n```\n\n\
+| a | b |\n|---|--:|\n| 1 | 2 |\n\n---\n\n## Section\n\n1. first\n2. second\n\n";
+
+    fn mixed() -> String {
+        let more: String = (0..40)
+            .map(|i| format!("Paragraph {i} of the rest.\n\n"))
+            .collect();
+        let tall: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        format!("{MIXED}{more}```\n{tall}```\n")
     }
 
     #[test]
@@ -1441,6 +1499,43 @@ mod tests {
     }
 
     #[test]
+    fn two_wide_code_blocks_with_the_same_text_are_both_shown() {
+        let code = format!("```\n{}\n```\n", "x".repeat(300));
+        let src = format!("{code}\nBetween.\n\n{code}");
+        let mut v = viewer((Source::Stdin, src), pane(100, 30));
+        let height = v.layout.scrollers[0].h as u32;
+        assert_eq!(v.layout.scrollers[0].key, v.layout.scrollers[1].key);
+        v.frame();
+        let first = sent(&mut v);
+        let text: Vec<Placement> = placements(&first)
+            .into_iter()
+            .filter(|p| p.z == 1 && p.src[3] == height)
+            .collect();
+        let ids: Vec<(u32, u32)> = text.iter().map(|p| (p.id, p.p)).collect();
+        assert_eq!(ids, [(text[0].id, 1), (text[0].id, 2)]);
+        assert!(text[1].py > text[0].py + height);
+    }
+
+    #[test]
+    fn a_code_image_the_terminal_keeps_refusing_is_given_up_on() {
+        let src = format!("```\n{}\n```\n", "x".repeat(300));
+        let mut v = viewer((Source::Stdin, src), pane(100, 30));
+        let s = &v.layout.scrollers[0];
+        let size = (CODE_W.min(s.content_w as u32), s.h as u32);
+        v.frame();
+        for round in 0..4 {
+            let text: Vec<Transmit> = (transmits(&sent(&mut v)).into_iter())
+                .filter(|t| (t.w, t.h) == size)
+                .collect();
+            assert_eq!(text.len(), usize::from(round < 3), "round {round}");
+            if let Some(lost) = text.first() {
+                assert!(v.handle(Event::ImageGone(lost.id)));
+            }
+            v.frame();
+        }
+    }
+
+    #[test]
     fn an_image_the_terminal_keeps_refusing_is_given_up_on() {
         let mut v = viewer((Source::Stdin, paragraphs(80).join("\n\n")), pane(100, 80));
         v.frame();
@@ -1456,7 +1551,7 @@ mod tests {
         v.frame();
         let after = sent(&mut v);
         assert_eq!(transmits(&after), []);
-        assert_eq!(placements(&after).len(), 3);
+        assert_eq!(tiles(&after).len(), v.visible().len() - 1);
     }
 
     #[test]
@@ -1464,36 +1559,67 @@ mod tests {
         let mut v = viewer((Source::Stdin, paragraphs(400).join("\n\n")), pane(100, 30));
         v.set_scroll(6000.0);
         v.frame();
-        assert_eq!(*v.visible().start(), 11);
-        assert_eq!(*v.visible().end(), 12);
+        let seen = v.visible();
         sent(&mut v);
         assert!(!v.prefetch(false));
         assert_eq!(transmits(&sent(&mut v)), []);
+        let (above, below) = (v.key(seen.start - 1), v.key(seen.end));
         assert!(v.prefetch(true));
-        assert!(v.tiles.contains(13) && !v.tiles.contains(10));
+        assert!(v.tiles.contains(below) && !v.tiles.contains(above));
         v.set_scroll(5990.0);
+        let now = v.visible();
+        let (above, further) = (v.key(now.start - 1), v.key(seen.end + 1));
+        assert!(!v.tiles.contains(above));
         assert!(v.prefetch(true));
-        assert!(v.tiles.contains(10) && !v.tiles.contains(14));
+        assert!(v.tiles.contains(above) && !v.tiles.contains(further));
         assert_eq!(transmits(&sent(&mut v)).len(), 2);
     }
 
     #[test]
-    fn tiles_uploaded_together_match_tiles_uploaded_one_at_a_time() {
-        let src = paragraphs(80).join("\n\n");
-        let mut together = viewer((Source::Stdin, src.clone()), pane(100, 80));
-        let mut apart = viewer((Source::Stdin, src), pane(100, 80));
-        let visible: Vec<u32> = together.visible().collect();
-        assert_eq!(visible, [0, 1, 2, 3]);
-        together.upload(&visible);
-        for t in &visible {
-            apart.upload(&[*t]);
+    fn prefetch_keeps_what_it_fetched_when_the_budget_is_too_small() {
+        let words = "word ".repeat(400);
+        let src: String = (0..20).map(|i| format!("{i} {words}\n\n")).collect();
+        let mut v = viewer((Source::Stdin, src), pane(100, 2));
+        let edge = v.strips[4].top;
+        v.set_scroll(edge as f32 - 30.0);
+        v.frame();
+        assert_eq!(v.visible(), 3..4);
+        let turns = (0..400).take_while(|_| v.prefetch(true)).count();
+        assert!((1..400).contains(&turns), "{turns}");
+        let near = v.span(edge - 70, edge + 30);
+        assert_eq!(near, 3..5);
+        let pixels: u64 = near.clone().map(|i| 1000 * v.strips[i].h as u64).sum();
+        assert!(pixels > KEPT_VIEWS * 1000 * 20, "{pixels}");
+        for i in near {
+            let key = v.key(i);
+            assert!(v.tiles.contains(key), "strip {i}");
         }
-        assert!(together.out == apart.out);
-        let sent = String::from_utf8_lossy(&together.out).into_owned();
-        let sent: Vec<Option<u32>> = transmits(&sent).iter().map(|t| Some(t.id)).collect();
-        let live: Vec<Option<u32>> = visible.iter().map(|t| together.tiles.get(*t)).collect();
-        assert_eq!(sent.len(), 4);
-        assert_eq!(live, sent);
+    }
+
+    #[test]
+    fn images_unused_longest_are_freed_to_keep_within_the_budget() {
+        let mut v = viewer((Source::Stdin, paragraphs(900).join("\n\n")), pane(100, 30));
+        let budget = KEPT_VIEWS * 1000 * 580;
+        let mut live: HashMap<u32, u64> = HashMap::new();
+        let mut freed = 0;
+        for step in 0..12 {
+            v.set_scroll(step as f32 * 2900.0);
+            v.frame();
+            let turns = (0..400).take_while(|_| v.prefetch(true)).count();
+            assert!(turns < 400);
+            let sent = sent(&mut v);
+            for t in transmits(&sent) {
+                live.insert(t.id, t.w as u64 * t.h as u64);
+            }
+            for id in frees(&sent) {
+                assert!(live.remove(&id).is_some());
+                freed += 1;
+            }
+            assert!(live.values().sum::<u64>() <= budget, "step {step}");
+        }
+        assert!(freed > 100, "{freed}");
+        v.frame();
+        assert_eq!(transmits(&sent(&mut v)), []);
     }
 
     #[test]
@@ -1515,20 +1641,110 @@ mod tests {
     }
 
     #[test]
-    fn a_relayout_with_the_same_pixels_uploads_nothing() {
-        let mut v = viewer((Source::Stdin, paragraphs(80).join("\n\n")), pane(100, 80));
+    fn a_relayout_that_changes_nothing_uploads_nothing() {
+        let mut v = viewer((Source::Stdin, mixed()), pane(100, 80));
         v.frame();
         let first = sent(&mut v);
-        assert_eq!(transmits(&first).len(), 4);
+        assert!(uploads(&first, 1000).len() > 8);
         v.relayout();
         v.frame();
         let again = sent(&mut v);
-        assert_eq!(transmits(&again), []);
-        assert_eq!(placements(&again), placements(&first));
+        assert_eq!(uploads(&again, 1000), []);
+        assert_eq!(tiles(&again), tiles(&first));
     }
 
     #[test]
-    fn an_edit_uploads_only_the_tile_it_touches() {
+    fn a_width_seen_before_uploads_nothing() {
+        let mut v = viewer((Source::Stdin, mixed()), pane(240, 40));
+        v.frame();
+        let full = sent(&mut v);
+        assert!(v.handle(Event::Char('w')));
+        v.frame();
+        assert!(uploads(&sent(&mut v), 2400).len() > 8);
+        assert!(v.handle(Event::Char('w')));
+        v.frame();
+        let back = sent(&mut v);
+        assert_eq!(uploads(&back, 2400), []);
+        assert_eq!(tiles(&back), tiles(&full));
+    }
+
+    #[test]
+    fn blocks_that_look_the_same_share_an_image() {
+        let src = "Top.\n\nSame.\n\nSame.\n\nSame.\n\nEnd.";
+        let mut v = viewer((Source::Stdin, src.into()), pane(100, 30));
+        v.frame();
+        let first = sent(&mut v);
+        let placed = tiles(&first);
+        assert_eq!(transmits(&first).len(), placed.len() - 2);
+        let same: Vec<(u32, u32)> = placed[1..4].iter().map(|p| (p.id, p.p)).collect();
+        let id = placed[1].id;
+        assert_eq!(same, [(id, 1), (id, 2), (id, 3)]);
+        assert!(placed[1].py < placed[2].py && placed[2].py < placed[3].py);
+        v.set_scroll(0.0);
+        v.dirty = true;
+        v.resize(pane(100, 2));
+        v.frame();
+        let small = sent(&mut v);
+        assert_eq!(tiles(&small).len(), 1);
+        let gone = format!("a=d,q=2,d=i,i={}\x1b", placed[1].id);
+        assert!(small.contains(&gone), "{small:?}");
+    }
+
+    #[test]
+    fn strips_with_the_same_key_have_the_same_pixels() {
+        let base = mixed();
+        let above = format!("An opening paragraph, new.\n\nAnd another one.\n\n{base}");
+        let edited = base.replace("Paragraph 7 of", "Paragraph seven of");
+        let mut seen: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut keys = Vec::new();
+        let mut note = |v: &mut Viewer| {
+            let strips = drawn(v);
+            for (key, pixels) in &strips {
+                let known = seen.entry(*key).or_insert_with(|| pixels.clone());
+                assert!(known == pixels);
+            }
+            strips
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<HashSet<u64>>()
+        };
+        for src in [&base, &above, &edited] {
+            keys.push(note(&mut viewer(
+                (Source::Stdin, src.clone()),
+                pane(100, 30),
+            )));
+        }
+        let mut v = viewer((Source::Stdin, base.clone()), pane(100, 30));
+        let marks = Changes {
+            changed: vec![1, 4],
+            deleted: vec![3],
+        };
+        v.layout
+            .set_marks(&marks, v.theme.link, v.theme.alerts.caution);
+        v.strips = cut(&v.layout.cuts, v.doc_h());
+        let marked = note(&mut v);
+        note(&mut viewer((Source::Stdin, base.clone()), pane(130, 30)));
+        let mut zoomed = viewer((Source::Stdin, base.clone()), pane(100, 30));
+        assert!(zoomed.handle(Event::Char('+')));
+        zoomed.settle();
+        note(&mut zoomed);
+        let doc = doc::parse(&base);
+        let config = Config::parse("animate = false\ntheme = claude-light");
+        let read = (Source::Stdin, base.clone());
+        let replies = Replies::default();
+        let mut light = Viewer::new(Tty::fake(), pane(100, 30), replies, config, read, doc, None);
+        light.relayout();
+        note(&mut light);
+
+        let n = keys[0].len();
+        assert!(n > 40, "{n}");
+        assert_eq!(keys[0].difference(&keys[1]).count(), 1);
+        assert_eq!(keys[0].difference(&keys[2]).count(), 1);
+        assert_eq!(keys[0].difference(&marked).count(), 4);
+    }
+
+    #[test]
+    fn an_edit_uploads_the_block_it_changes_and_moves_the_rest() {
         let dir = std::env::temp_dir().join(format!("rex-markdown-tile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("doc.md");
@@ -1536,22 +1752,49 @@ mod tests {
         std::fs::write(&path, paras.join("\n\n")).unwrap();
         let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 80));
         v.frame();
-        let first = transmits(&sent(&mut v));
-        let block = (0..80)
-            .find(|&i| v.layout.block_top(i).unwrap() > 512.0 + 40.0)
-            .unwrap();
-        assert!(v.layout.block_top(block + 1).unwrap() < 1024.0);
-        paras[block] = format!("Paragraph {block}!");
+        let first = tiles(&sent(&mut v));
+        paras[3] = "A much longer paragraph. ".repeat(12);
         std::fs::write(&path, paras.join("\n\n")).unwrap();
         v.reload();
         v.frame();
         let after = sent(&mut v);
-        let sizes = |t: &[Transmit]| t.iter().map(|t| (t.w, t.h)).collect::<Vec<_>>();
-        assert_eq!(sizes(&transmits(&after)), [(1000, 512)]);
-        let kept: Vec<u32> = placements(&after).iter().map(|p| p.id).collect();
-        assert_eq!(kept[0], first[0].id);
-        assert_ne!(kept[1], first[1].id);
-        assert_eq!(kept[2..], [first[2].id, first[3].id]);
+        let sent = transmits(&after);
+        assert_eq!(sent.len(), 1);
+        let after = tiles(&after);
+        let ids = |t: &[Placement]| t.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&after[..3]), ids(&first[..3]));
+        assert_eq!(after[3].id, sent[0].id);
+        let moved = after[4].py - first[4].py;
+        assert!(moved > 20, "{moved}");
+        let below = after.len() - 4;
+        assert!(below > 20);
+        for (new, old) in after[4..].iter().zip(&first[4..]) {
+            assert_eq!((new.id, new.py), (old.id, old.py + moved));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_the_change_marks_redraws_only_the_marked_block() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let mut paras = paragraphs(20);
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        v.frame();
+        sent(&mut v);
+        paras[3] = "Paragraph three.".into();
+        std::fs::write(&path, paras.join("\n\n")).unwrap();
+        v.reload();
+        v.frame();
+        let marked = sent(&mut v);
+        assert_eq!(transmits(&marked).len(), 1);
+        assert!(v.handle(Event::Esc));
+        v.frame();
+        let cleared = sent(&mut v);
+        assert_eq!(transmits(&cleared).len(), 1);
+        assert_ne!(tiles(&cleared)[3].id, tiles(&marked)[3].id);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1560,16 +1803,17 @@ mod tests {
         let mut v = fixed(&paragraphs(80).join("\n\n"), pane(200, 30));
         v.frame();
         let wide = placements(&sent(&mut v));
-        assert_eq!((wide[0].col, wide[0].src), (1, [0, 0, 2000, 512]));
+        let h = wide[0].src[3];
+        assert_eq!((wide[0].col, wide[0].src), (1, [0, 0, 2000, h]));
         v.resize(pane(150, 30));
         v.frame();
         let narrow = placements(&sent(&mut v));
-        assert_eq!((narrow[0].col, narrow[0].src), (1, [250, 0, 1500, 512]));
+        assert_eq!((narrow[0].col, narrow[0].src), (1, [250, 0, 1500, h]));
         assert_eq!(narrow[0].id, wide[0].id);
         v.resize(pane(240, 30));
         v.frame();
         let wider = placements(&sent(&mut v));
-        assert_eq!((wider[0].col, wider[0].src), (21, [0, 0, 2000, 512]));
+        assert_eq!((wider[0].col, wider[0].src), (21, [0, 0, 2000, h]));
         assert_eq!(wider[0].id, wide[0].id);
     }
 

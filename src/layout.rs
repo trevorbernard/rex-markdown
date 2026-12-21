@@ -289,10 +289,66 @@ enum Item {
         x: i32,
         y: i32,
         img: Arc<RgbaImage>,
+        src: u64,
     },
 }
 
+fn hashed(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Item {
+    fn hash(&self, hasher: &mut DefaultHasher) {
+        let bits = f32::to_bits;
+        match self {
+            Item::Text { x, y, buf, color } => {
+                let (metrics, (width, _)) = (buf.metrics(), buf.size());
+                let size = [metrics.font_size, metrics.line_height].map(bits);
+                (
+                    0u8,
+                    [*x, *y].map(bits),
+                    buf.key,
+                    size,
+                    width.map(bits),
+                    color,
+                )
+                    .hash(hasher);
+            }
+            Item::Rect {
+                x,
+                y,
+                w,
+                h,
+                r,
+                color,
+            } => (1u8, [*x, *y, *w, *h, *r].map(bits), color).hash(hasher),
+            Item::Stroke {
+                x,
+                y,
+                s,
+                r,
+                t,
+                color,
+            } => (2u8, [*x, *y, *s, *r, *t].map(bits), color).hash(hasher),
+            Item::Line {
+                x0,
+                y0,
+                x1,
+                y1,
+                t,
+                color,
+            } => (3u8, [*x0, *y0, *x1, *y1, *t].map(bits), color).hash(hasher),
+            Item::Image { x, y, img, src } => {
+                (4u8, x, y, src, img.dimensions()).hash(hasher);
+            }
+        }
+    }
+}
+
 struct Placed {
+    origin: f32,
     top: f32,
     bottom: f32,
     item: Item,
@@ -300,7 +356,7 @@ struct Placed {
 
 struct Extent {
     top: f32,
-    bottom: f32,
+    h: f32,
     left: f32,
 }
 
@@ -404,6 +460,7 @@ pub struct Layout {
     pub height: f32,
     /// y of each top-level block, parallel to `Doc::blocks`.
     pub tops: Vec<f32>,
+    pub cuts: Vec<f32>,
     pub anchors: HashMap<String, f32>,
     pub hits: Vec<Hit>,
     items: Vec<Placed>,
@@ -467,6 +524,7 @@ struct Ctx<'a> {
     baseline: f32,
     /// Leftmost x the current top-level block reached (wide blocks break out).
     min_x: f32,
+    origin: f32,
     /// Body x-height and cap height, per em.
     xh: f32,
     cap: f32,
@@ -539,7 +597,14 @@ fn last_line_words(buf: &Buffer) -> usize {
 
 impl<'a> Ctx<'a> {
     fn push(&mut self, top: f32, bottom: f32, item: Item) {
-        self.out.items.push(Placed { top, bottom, item });
+        let origin = self.origin;
+        let placed = Placed {
+            origin,
+            top,
+            bottom,
+            item,
+        };
+        self.out.items.push(placed);
     }
 
     fn shape(
@@ -668,7 +733,7 @@ impl<'a> Ctx<'a> {
             } else {
                 let hit = Hit {
                     x: x + x0,
-                    y: y + top,
+                    y: self.origin + y + top,
                     w: x1 - x0,
                     h: lh,
                     link: meta - META_LINK,
@@ -810,7 +875,8 @@ impl<'a> Ctx<'a> {
                     track: display_tracking(scale) + if self.dark { 0.004 } else { 0.0 },
                     tnum: false,
                 };
-                self.out.anchors.entry(slug(spans)).or_insert(y);
+                let at = self.origin + y;
+                self.out.anchors.entry(slug(spans)).or_insert(at);
                 self.out.headings.push(Heading {
                     level: *level,
                     text: spans
@@ -819,7 +885,7 @@ impl<'a> Ctx<'a> {
                         .collect::<String>()
                         .trim()
                         .to_string(),
-                    y,
+                    y: at,
                 });
                 y + self.balanced(spans, x, y, w, st)
             }
@@ -981,7 +1047,7 @@ impl<'a> Ctx<'a> {
         if let Some(bg) = bg {
             self.out.codes.push(CodeBlock {
                 x,
-                y,
+                y: self.origin + y,
                 w,
                 h,
                 text: code.trim_end_matches('\n').to_string(),
@@ -1018,12 +1084,12 @@ impl<'a> Ctx<'a> {
             self.push(bar_y, bar_y + bar, track);
             self.out.scrollers.push(Scroller {
                 x: sx,
-                y: (y + pad).round(),
+                y: self.origin + (y + pad).round(),
                 w: sw,
                 h: buf_height(&buf).ceil(),
                 content_w: natural.ceil(),
                 key: hasher.finish(),
-                bar_y,
+                bar_y: self.origin + bar_y,
                 bar,
                 buf,
                 color: fg,
@@ -1284,6 +1350,7 @@ impl<'a> Ctx<'a> {
 
     fn image(&mut self, url: &str, alt: &str, x: f32, y: f32, w: f32) -> f32 {
         let path = (!url.contains("://")).then(|| self.dir.join(url));
+        let src = hashed(&path);
         let img = match path {
             None => None,
             Some(path) if is_svg(&path) => {
@@ -1328,6 +1395,7 @@ impl<'a> Ctx<'a> {
                 x: x as i32,
                 y: y as i32,
                 img,
+                src,
             },
         );
         y + h
@@ -1389,6 +1457,7 @@ fn measure<'a>(
         cap: 0.727,
         code_scale: CODE_XH,
         min_x: 0.0,
+        origin: 0.0,
         depth: 0,
         out: Layout::default(),
     };
@@ -1466,21 +1535,26 @@ pub fn layout(
     let base = ctx.base;
     (ctx.out.column, ctx.out.left, ctx.out.wide, ctx.out.base) = (col, x, wide, base);
     ctx.out.tops.reserve(doc.blocks.len());
-    let mut y = base * 1.2;
+    let mut y = 0.0;
     for (i, (_, b)) in doc.blocks.iter().enumerate() {
-        if i > 0 {
-            y += ctx.gap(&doc.blocks[i - 1].1, b, ctx.sp(PARA_GAP));
-        }
+        let gap = match i.checked_sub(1) {
+            Some(prev) => ctx.gap(&doc.blocks[prev].1, b, ctx.sp(PARA_GAP)),
+            None => base * 1.2,
+        };
+        y = (y + gap).round();
+        let above = if i > 0 { (gap / 2.0).floor() } else { y };
+        ctx.out.cuts.push(y - above);
         ctx.out.tops.push(y);
         ctx.wide = Some((wide_left, wide));
         ctx.min_x = x;
-        let top = y;
-        y = ctx.block(b, x, y, col, theme.fg);
+        ctx.origin = y;
+        let h = ctx.block(b, x, 0.0, col, theme.fg);
         ctx.out.extents.push(Extent {
-            top,
-            bottom: y,
+            top: y,
+            h,
             left: ctx.min_x,
         });
+        y += h;
         ctx.wide = None;
     }
     ctx.out.height = y + base * 2.0;
@@ -1570,13 +1644,28 @@ impl Layout {
         self.column == other.column && self.need.min(self.wide) == self.need.min(other.wide)
     }
 
+    fn within(&self, top: i32, h: i32) -> impl Iterator<Item = &Placed> {
+        let (top, bottom) = (top as f32, (top + h) as f32);
+        (self.items.iter().chain(&self.marks)).filter(move |placed| {
+            placed.origin + placed.bottom >= top && placed.origin + placed.top <= bottom
+        })
+    }
+
+    pub fn key(&self, top: u32, h: u32, w: u32, bg: Option<Rgb>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (w, h, bg).hash(&mut hasher);
+        for placed in self.within(top as i32, h as i32) {
+            (top as i32 - placed.origin as i32).hash(&mut hasher);
+            placed.item.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Rasterizes everything that intersects the canvas strip.
     pub fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
-        let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
-        for placed in self.items.iter().chain(&self.marks) {
-            if placed.bottom < top || placed.top > bottom {
-                continue;
-            }
+        let top = canvas.y0;
+        for placed in self.within(top, canvas.h) {
+            canvas.y0 = top - placed.origin as i32;
             match &placed.item {
                 Item::Rect {
                     x,
@@ -1602,10 +1691,11 @@ impl Layout {
                     t,
                     color,
                 } => canvas.square_stroke(*x, *y, *s, *r, *t, *color),
-                Item::Image { x, y, img } => canvas.image(*x, *y, img),
+                Item::Image { x, y, img, .. } => canvas.image(*x, *y, img),
                 Item::Text { x, y, buf, color } => draw_text(fonts, canvas, *x, *y, buf, *color),
             }
         }
+        canvas.y0 = top;
     }
 
     /// Replaces the change markers: a bar beside each changed block and a
@@ -1615,7 +1705,7 @@ impl Layout {
         let base = self.base.max(6.0);
         let t = (base * 0.14).round().max(2.0);
         let gutter = |left: f32| (left - (base * 0.9).min(left * 0.6)).round();
-        let mark = |x: f32, y: f32, h: f32, c: Rgb| {
+        let mark = |origin: f32, x: f32, y: f32, h: f32, c: Rgb| {
             let item = Item::Rect {
                 x,
                 y,
@@ -1625,6 +1715,7 @@ impl Layout {
                 color: [c[0], c[1], c[2], 255],
             };
             Placed {
+                origin,
                 top: y,
                 bottom: y + h,
                 item,
@@ -1633,19 +1724,23 @@ impl Layout {
         for &i in &changes.changed {
             if let Some(e) = self.extents.get(i) {
                 self.marks
-                    .push(mark(gutter(e.left), e.top, e.bottom - e.top, color));
+                    .push(mark(e.top, gutter(e.left), 0.0, e.h, color));
             }
         }
         for &i in &changes.deleted {
             let prev = i.checked_sub(1).and_then(|p| self.extents.get(p));
-            let (y, left) = match (prev, self.extents.get(i)) {
-                (Some(p), Some(n)) => ((p.bottom + n.top) / 2.0, p.left.min(n.left)),
-                (Some(p), None) => (p.bottom + base * 0.5, p.left),
-                (None, Some(n)) => (n.top - base * 0.5, n.left),
-                (None, None) => (base, self.left),
+            let (origin, y, left) = match (prev, self.extents.get(i)) {
+                (Some(p), Some(n)) => {
+                    let gap = n.top - p.top - p.h;
+                    (p.top, p.h + gap / 2.0, p.left.min(n.left))
+                }
+                (Some(p), None) => (p.top, p.h + base * 0.5, p.left),
+                (None, Some(n)) => (n.top, -base * 0.5, n.left),
+                (None, None) => (0.0, base, self.left),
             };
             let h = base * 0.5;
-            self.marks.push(mark(gutter(left), y - h / 2.0, h, removed));
+            self.marks
+                .push(mark(origin, gutter(left), y - h / 2.0, h, removed));
         }
     }
 
@@ -1654,7 +1749,7 @@ impl Layout {
     pub fn text_rows(&self, blocks: Option<&[usize]>) -> Vec<TextRow> {
         let ranges: Option<Vec<(f32, f32)>> = blocks.map(|bs| {
             bs.iter()
-                .filter_map(|&b| self.extents.get(b).map(|e| (e.top, e.bottom)))
+                .filter_map(|&b| self.extents.get(b).map(|e| (e.top, e.top + e.h)))
                 .collect()
         });
         let mut rows = Vec::new();
@@ -1662,13 +1757,13 @@ impl Layout {
             let Item::Text { x, y, buf, .. } = &placed.item else {
                 continue;
             };
+            let (top, bottom) = (placed.origin + placed.top, placed.origin + placed.bottom);
             if let Some(rs) = &ranges
-                && !rs
-                    .iter()
-                    .any(|(t, b)| placed.top >= t - 0.5 && placed.bottom <= b + 0.5)
+                && !rs.iter().any(|(t, b)| top >= t - 0.5 && bottom <= b + 0.5)
             {
                 continue;
             }
+            let y = placed.origin + y;
             for run in buf.layout_runs() {
                 let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
                     continue;
@@ -1821,6 +1916,138 @@ mod tests {
         assert!(wide[0].0 < 1200 && wide[0].1 == (wide[0].0 as f32 / 100.0).round() as u32);
         assert_eq!(sizes("![a](broken.svg)", 16.0), []);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_strip_key_follows_everything_drawn_in_the_strip() {
+        let mut fonts = Fonts::load(None, None, None);
+        let mut images = ImageCache::new();
+        let theme = crate::theme::Config::parse("").theme(None, None);
+        let doc = crate::doc::parse("Hello.\n\n```\ncode\n```\n");
+        let mut fresh = || {
+            layout(
+                &doc,
+                &mut fonts,
+                &mut images,
+                Path::new(""),
+                theme,
+                600,
+                20.0,
+            )
+        };
+        let plain = fresh().key(0, 200, 600, None);
+        let again = fresh();
+        assert_eq!(plain, again.key(0, 200, 600, None));
+        assert_ne!(plain, again.key(0, 200, 600, Some([1, 2, 3])));
+        assert_ne!(plain, again.key(0, 200, 601, None));
+        assert_ne!(plain, again.key(0, 201, 600, None));
+        assert_ne!(plain, again.key(1, 200, 600, None));
+        let changes: [fn(&mut Item); 7] = [
+            |item| {
+                if let Item::Text { x, .. } = item {
+                    *x += 1.0;
+                }
+            },
+            |item| {
+                if let Item::Text { y, .. } = item {
+                    *y += 1.0;
+                }
+            },
+            |item| {
+                if let Item::Text { color, .. } = item {
+                    color[0] ^= 1;
+                }
+            },
+            |item| {
+                if let Item::Text { buf, .. } = item {
+                    let metrics = buf.metrics();
+                    buf.set_metrics(Metrics::new(metrics.font_size + 1.0, metrics.line_height));
+                }
+            },
+            |item| {
+                if let Item::Text { buf, .. } = item {
+                    buf.set_size(Some(77.0), None);
+                }
+            },
+            |item| {
+                if let Item::Rect { h, .. } = item {
+                    *h += 1.0;
+                }
+            },
+            |item| {
+                if let Item::Rect { color, .. } = item {
+                    color[3] ^= 1;
+                }
+            },
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut l = fresh();
+            l.items
+                .iter_mut()
+                .for_each(|placed| change(&mut placed.item));
+            assert_ne!(plain, l.key(0, 200, 600, None), "change {n}");
+        }
+    }
+
+    #[test]
+    fn two_images_of_one_size_have_different_strip_keys() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, shade) in [("a.png", 10), ("b.png", 200)] {
+            RgbaImage::from_pixel(80, 40, image::Rgba([shade, shade, shade, 255]))
+                .save(dir.join(name))
+                .unwrap();
+        }
+        let mut fonts = Fonts::load(None, None, None);
+        let mut images = ImageCache::new();
+        let mut key = |src: &str| {
+            let theme = crate::theme::Config::parse("").theme(None, None);
+            let doc = crate::doc::parse(src);
+            layout(&doc, &mut fonts, &mut images, &dir, theme, 600, 20.0).key(0, 100, 600, None)
+        };
+        let a = key("![x](a.png)");
+        assert_eq!(a, key("![x](a.png)"));
+        assert_ne!(a, key("![x](b.png)"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn positions_of_later_blocks_are_page_positions() {
+        let mut fonts = Fonts::load(None, None, None);
+        let mut images = ImageCache::new();
+        let theme = crate::theme::Config::parse("").theme(None, None);
+        let filler = "Filler.\n\n".repeat(30);
+        let wide = "x".repeat(400);
+        let src =
+            format!("{filler}## Head\n\nSee [here](a.md).\n\n```\ncode\n```\n\n```\n{wide}\n```\n");
+        let doc = crate::doc::parse(&src);
+        let l = layout(
+            &doc,
+            &mut fonts,
+            &mut images,
+            Path::new(""),
+            theme,
+            600,
+            20.0,
+        );
+        let span = |i: usize| l.tops[i]..l.tops.get(i + 1).copied().unwrap_or(l.height);
+        assert!(l.tops[30] > 600.0);
+        assert!(span(30).contains(&l.headings[0].y));
+        assert_eq!(l.anchors["head"], l.headings[0].y);
+        assert!(span(31).contains(&l.hits[0].y));
+        assert!(span(32).contains(&l.codes[0].y));
+        let s = &l.scrollers[0];
+        assert!(span(33).contains(&s.y) && span(33).contains(&s.bar_y));
+        let rows = l.text_rows(Some(&[31]));
+        assert_eq!(rows.len(), 1);
+        assert!(span(31).contains(&rows[0].top));
+        let mut strip = Canvas::new(600, 40, l.tops[31] as i32, None);
+        l.draw(&mut fonts, &mut strip);
+        let mut page = Canvas::new(600, l.height as u32, 0, None);
+        l.draw(&mut fonts, &mut page);
+        let from = l.tops[31] as usize * 600 * 4;
+        assert!(strip.data.iter().any(|b| *b != 0));
+        assert!(strip.data == page.data[from..from + strip.data.len()]);
     }
 
     #[test]
