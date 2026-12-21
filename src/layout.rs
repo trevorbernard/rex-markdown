@@ -3,7 +3,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
@@ -17,6 +16,7 @@ use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
 use crate::doc::{Block, Doc, Row, Span, SpanStyle, local_path, slug};
 use crate::highlight::{self, Lang};
 use crate::theme::{Measure, Theme};
+use crate::watch::Stamp;
 
 pub struct Fonts {
     pub fs: FontSystem,
@@ -105,22 +105,6 @@ impl Deref for Shaped {
 impl DerefMut for Shaped {
     fn deref_mut(&mut self) -> &mut Buffer {
         &mut self.buf
-    }
-}
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq)]
-struct Stamp {
-    modified: SystemTime,
-    len: u64,
-}
-
-impl Stamp {
-    fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Stamp {
-            modified: meta.modified().ok()?,
-            len: meta.len(),
-        })
     }
 }
 

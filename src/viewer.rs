@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::ops::{ControlFlow, Range};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::canvas::Canvas;
 use crate::diff;
@@ -19,12 +20,14 @@ use crate::rex::{self, Control, Resume, Status};
 use crate::term::{self, Event, Replies, Size, Tty};
 use crate::theme::{Config, Measure, Theme, Zoom};
 use crate::tiles::{Ids, Tiles};
-use crate::watch::Watch;
+use crate::watch::{Stamp, Watch};
 
 const TILE: u32 = 512;
 const CODE_W: u32 = 2048;
 const KEPT_VIEWS: u64 = 9;
 const POLL: Duration = Duration::from_millis(250);
+const QUIET: Duration = Duration::from_millis(100);
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Frame interval while text types in.
 const FRAME: Duration = Duration::from_millis(16);
 /// How long the first paint waits for code highlighters.
@@ -57,7 +60,13 @@ impl std::str::FromStr for Share {
 
 struct Followed {
     control: Control,
-    seen: Option<SystemTime>,
+    seen: Option<Stamp>,
+}
+
+struct Changing {
+    stamp: Stamp,
+    since: Instant,
+    first: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,10 +108,7 @@ fn cut(cuts: &[f32], doc_h: u32) -> Vec<Strip> {
 }
 
 enum Source {
-    File {
-        path: PathBuf,
-        mtime: Option<SystemTime>,
-    },
+    File { path: PathBuf, stamp: Option<Stamp> },
     Stdin,
 }
 
@@ -146,6 +152,7 @@ struct Viewer {
     baseline: Vec<String>,
     changes: Changes,
     watch: Watch,
+    changing: Option<Changing>,
     /// Readable once the highlighters being built in the background are ready.
     warming: Option<UnixStream>,
     config: Config,
@@ -156,17 +163,13 @@ struct Viewer {
     ask_colors: Vec<Instant>,
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
 fn read_source(file: Option<&Path>) -> io::Result<(Source, String)> {
     match file {
         Some(p) if p != Path::new("-") => {
             let path = std::fs::canonicalize(p)?;
-            let mtime = mtime(&path);
+            let stamp = Stamp::of(&path);
             let src = std::fs::read_to_string(&path)?;
-            Ok((Source::File { path, mtime }, src))
+            Ok((Source::File { path, stamp }, src))
         }
         _ => Ok((Source::Stdin, io::read_to_string(io::stdin())?)),
     }
@@ -174,7 +177,7 @@ fn read_source(file: Option<&Path>) -> io::Result<(Source, String)> {
 
 pub fn run(opts: Opts) -> io::Result<()> {
     let followed = opts.follow.map(|target| Followed {
-        seen: mtime(&target),
+        seen: Stamp::of(&target),
         control: Control { target },
     });
     let file = followed
@@ -268,6 +271,7 @@ impl Viewer {
             baseline,
             changes: Changes::default(),
             watch: Watch::new(),
+            changing: None,
             warming: None,
             term_colors: (replies.fg, replies.bg),
             ask_colors: if replies.bg.is_none() {
@@ -790,6 +794,7 @@ impl Viewer {
     fn load(&mut self, path: &Path) -> io::Result<()> {
         let (source, src) = read_source(Some(path))?;
         self.source = source;
+        self.changing = None;
         self.src = src;
         self.doc = doc::parse(&self.src);
         self.warm();
@@ -808,13 +813,20 @@ impl Viewer {
             return;
         };
         let path = path.clone();
-        let modified = mtime(&path);
-        let Ok(src) = std::fs::read_to_string(&path) else {
+        let now = Stamp::of(&path);
+        let read = std::fs::read_to_string(&path);
+        let settled = match &read {
+            Ok(_) => true,
+            Err(e) => e.kind() == io::ErrorKind::InvalidData,
+        };
+        if let Source::File { stamp, .. } = &mut self.source
+            && settled
+        {
+            *stamp = now;
+        }
+        let Ok(src) = read else {
             return;
         };
-        if let Source::File { mtime: m, .. } = &mut self.source {
-            *m = modified;
-        }
         if src == self.src {
             return;
         }
@@ -862,9 +874,43 @@ impl Viewer {
         }
     }
 
-    fn poll_files(&mut self) {
+    fn changed(&mut self, finished: &[OsString], now: Instant) -> bool {
+        let Source::File { path, stamp: shown } = &self.source else {
+            return false;
+        };
+        let stamp = match Stamp::of(path) {
+            Some(stamp) if Some(stamp) != *shown => stamp,
+            _ => {
+                self.changing = None;
+                return false;
+            }
+        };
+        let changing = self.changing.get_or_insert(Changing {
+            stamp,
+            since: now,
+            first: now,
+        });
+        if changing.stamp != stamp {
+            changing.stamp = stamp;
+            changing.since = now;
+        }
+        let quiet = if stamp.is_empty() { PATIENCE } else { QUIET };
+        let done = finished.iter().any(|name| path.file_name() == Some(name))
+            || now.saturating_duration_since(changing.since) >= quiet
+            || now.saturating_duration_since(changing.first) >= PATIENCE;
+        if done {
+            self.changing = None;
+        }
+        done
+    }
+
+    fn poll_every(&self) -> Duration {
+        if self.changing.is_some() { QUIET } else { POLL }
+    }
+
+    fn poll_files(&mut self, finished: &[OsString], now: Instant) {
         if let Some(f) = &mut self.followed {
-            let m = mtime(&f.control.target);
+            let m = Stamp::of(&f.control.target);
             if m != f.seen {
                 f.seen = m;
                 let target = f.control.read_target();
@@ -885,9 +931,7 @@ impl Viewer {
                 }
             }
         }
-        if let Source::File { path, mtime: m } = &self.source
-            && mtime(path) != *m
-        {
+        if self.changed(finished, now) {
             self.reload();
         }
         if self.images.stale() {
@@ -1226,7 +1270,11 @@ impl Viewer {
             let timeout = if self.prefetch(idle) {
                 Duration::ZERO
             } else {
-                let poll = if self.reveal.is_some() { FRAME } else { POLL };
+                let poll = if self.reveal.is_some() {
+                    FRAME
+                } else {
+                    self.poll_every()
+                };
                 let next = [self.relayout_at, self.ask_colors.last().copied()];
                 next.into_iter().flatten().fold(poll, |d, t| {
                     d.min(t.saturating_duration_since(Instant::now()))
@@ -1238,8 +1286,9 @@ impl Viewer {
             if term::terminated() {
                 return Ok(());
             }
-            if watched && self.watch.drain() {
-                self.poll_files();
+            if watched {
+                let finished = self.watch.drain();
+                self.poll_files(&finished, Instant::now());
             }
             if warmed {
                 self.warming = None;
@@ -1273,9 +1322,9 @@ impl Viewer {
                 self.resize(size);
             }
             self.settle();
-            if last_poll.elapsed() >= POLL {
+            if last_poll.elapsed() >= self.poll_every() {
                 last_poll = Instant::now();
-                self.poll_files();
+                self.poll_files(&[], last_poll);
                 if self
                     .msg
                     .as_ref()
@@ -2338,7 +2387,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
 
         paint(40, 30, [255, 0, 0]);
         vector(20);
-        v.poll_files();
+        v.poll_files(&[], Instant::now());
         shows_the_page(&mut v, screen, "created");
         assert_eq!(red(&mut v), 40 * 30);
         let short = green(&mut v);
@@ -2347,7 +2396,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
 
         paint(60, 50, [255, 0, 0]);
         vector(100);
-        v.poll_files();
+        v.poll_files(&[], Instant::now());
         let sent = shows_the_page(&mut v, screen, "edited");
         assert_eq!(red(&mut v), 60 * 50);
         assert!(green(&mut v) > short * 4);
@@ -2355,14 +2404,14 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
 
         let whole = std::fs::read(&png).unwrap();
         std::fs::write(&png, &whole[..whole.len() / 2]).unwrap();
-        v.poll_files();
+        v.poll_files(&[], Instant::now());
         let sent = shows_the_page(&mut v, screen, "half written");
         assert_eq!(red(&mut v), 60 * 50);
         assert_eq!(transmits(&sent), []);
         assert!(!v.images.stale());
 
         std::fs::remove_file(&png).unwrap();
-        v.poll_files();
+        v.poll_files(&[], Instant::now());
         shows_the_page(&mut v, screen, "removed");
         assert_eq!(red(&mut v), 0);
 
@@ -2397,6 +2446,67 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         assert_eq!((v.name().as_str(), v.scroll), ("my plan.md", at));
         v.follow_link(2);
         assert_eq!(v.name(), "100%25.md");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_document_still_being_written_is_not_shown_until_it_settles() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-half-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+        write("First.");
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let other = [OsString::from("other.md")];
+
+        write("");
+        v.poll_files(&[], at(0));
+        v.poll_files(&other, at(300));
+        assert_eq!(v.src, "First.");
+        write("Second, ha");
+        v.poll_files(&other, at(400));
+        assert_eq!((v.src.as_str(), v.poll_every()), ("First.", QUIET));
+        write("Second, whole.");
+        v.poll_files(&[], at(450));
+        v.poll_files(&[], at(500));
+        assert_eq!(v.src, "First.");
+        v.poll_files(&[], at(550));
+        assert_eq!((v.src.as_str(), v.poll_every()), ("Second, whole.", POLL));
+
+        write("Third.");
+        v.poll_files(&[OsString::from("doc.md")], at(600));
+        assert_eq!(v.src, "Third.");
+
+        let mut text = String::new();
+        let mut shown = Vec::new();
+        for ms in (1000..3200).step_by(50) {
+            text.push('x');
+            write(&text);
+            v.poll_files(&[], at(ms));
+            if v.src == text {
+                shown.push(ms);
+            }
+        }
+        assert_eq!(shown, [2000, 3050]);
+
+        std::fs::write(&path, b"cut \xc3").unwrap();
+        v.poll_files(&[], at(4000));
+        v.poll_files(&[], at(4100));
+        v.poll_files(&[], at(4200));
+        assert_eq!(v.poll_every(), POLL);
+        write("cut \u{e9}");
+        v.poll_files(&[], at(4300));
+        v.poll_files(&[], at(4400));
+        assert_eq!(v.src, "cut \u{e9}");
+        write("");
+        v.poll_files(&[], at(5000));
+        v.poll_files(&[], at(6000));
+        assert_eq!(v.src, "");
+        std::fs::remove_file(&path).unwrap();
+        v.poll_files(&[], at(7000));
+        assert_eq!(v.poll_every(), POLL);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
