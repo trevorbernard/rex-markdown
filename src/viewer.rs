@@ -890,6 +890,9 @@ impl Viewer {
         {
             self.reload();
         }
+        if self.images.stale() {
+            self.relayout();
+        }
     }
 
     fn follow_link(&mut self, link: usize) {
@@ -2287,5 +2290,82 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
             let v = configured("Text.", pane(100, 30), &format!("scale = {scale}"));
             assert!((6.0..100.0).contains(&v.base()), "{scale}: {}", v.base());
         }
+    }
+
+    #[test]
+    fn an_image_that_changes_on_disk_is_shown_as_it_is_now() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let png = dir.join("a.png");
+        let svg = dir.join("b.svg");
+        std::fs::write(
+            &path,
+            "Before.\n\n![one](a.png)\n\n![two](b.svg)\n\nAfter.\n",
+        )
+        .unwrap();
+        let paint = |w: u32, h: u32, rgb: [u8; 3]| {
+            let [r, g, b] = rgb;
+            image::RgbaImage::from_pixel(w, h, image::Rgba([r, g, b, 255]))
+                .save(&png)
+                .unwrap()
+        };
+        let vector = |h: u32| {
+            let text = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="{h}"><rect width="90" height="{h}" fill="#0f0"/></svg>"##
+            );
+            std::fs::write(&svg, text).unwrap()
+        };
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        let screen = &mut Screen::default();
+        shows_the_page(&mut v, screen, "missing");
+        let red = |v: &mut Viewer| {
+            direct(v)
+                .chunks(4)
+                .filter(|p| *p == [255, 0, 0, 255])
+                .count()
+        };
+        let green = |v: &mut Viewer| {
+            direct(v)
+                .chunks(4)
+                .filter(|p| *p == [0, 255, 0, 255])
+                .count()
+        };
+
+        paint(40, 30, [255, 0, 0]);
+        vector(20);
+        v.poll_files();
+        shows_the_page(&mut v, screen, "created");
+        assert_eq!(red(&mut v), 40 * 30);
+        let short = green(&mut v);
+        assert!(short > 0);
+        assert!(!v.images.stale());
+
+        paint(60, 50, [255, 0, 0]);
+        vector(100);
+        v.poll_files();
+        let sent = shows_the_page(&mut v, screen, "edited");
+        assert_eq!(red(&mut v), 60 * 50);
+        assert!(green(&mut v) > short * 4);
+        assert_eq!(transmits(&sent).len(), 3);
+
+        let whole = std::fs::read(&png).unwrap();
+        std::fs::write(&png, &whole[..whole.len() / 2]).unwrap();
+        v.poll_files();
+        let sent = shows_the_page(&mut v, screen, "half written");
+        assert_eq!(red(&mut v), 60 * 50);
+        assert_eq!(transmits(&sent), []);
+        assert!(!v.images.stale());
+
+        std::fs::remove_file(&png).unwrap();
+        v.poll_files();
+        shows_the_page(&mut v, screen, "removed");
+        assert_eq!(red(&mut v), 0);
+
+        std::fs::write(&path, "No pictures.\n").unwrap();
+        v.reload();
+        vector(30);
+        assert!(!v.images.stale());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

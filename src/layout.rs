@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
@@ -107,11 +108,71 @@ impl DerefMut for Shaped {
     }
 }
 
-/// Decoded images by path; `None` for one that failed to load.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+struct Stamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+}
+
+struct Loaded<T> {
+    picture: T,
+    stamp: Stamp,
+}
+
+struct Cached<T> {
+    seen: Option<Stamp>,
+    loaded: Option<Loaded<T>>,
+    used: bool,
+}
+
+impl<T> Default for Cached<T> {
+    fn default() -> Self {
+        Cached {
+            seen: None,
+            loaded: None,
+            used: false,
+        }
+    }
+}
+
+impl<T> Cached<T> {
+    fn refresh(&mut self, path: &Path, load: impl FnOnce() -> Option<T>) -> Option<&mut Loaded<T>> {
+        self.used = true;
+        let now = Stamp::of(path);
+        if now != self.seen {
+            self.seen = now;
+            match now {
+                None => self.loaded = None,
+                Some(stamp) => {
+                    if let Some(picture) = load() {
+                        self.loaded = Some(Loaded { picture, stamp });
+                    }
+                }
+            }
+        }
+        self.loaded.as_mut()
+    }
+
+    fn stale(&self, path: &Path) -> bool {
+        self.used && Stamp::of(path) != self.seen
+    }
+}
+
+/// Decoded images by path.
 #[derive(Default)]
 pub struct ImageCache {
-    raster: HashMap<PathBuf, Option<Raster>>,
-    svg: HashMap<PathBuf, Option<Svg>>,
+    raster: HashMap<PathBuf, Cached<Raster>>,
+    svg: HashMap<PathBuf, Cached<Svg>>,
     /// The viewer's fonts, for SVG text; copied when the first SVG loads.
     fonts: Option<Arc<SvgFonts>>,
 }
@@ -119,6 +180,18 @@ pub struct ImageCache {
 impl ImageCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn stale(&self) -> bool {
+        self.raster.iter().any(|(path, image)| image.stale(path))
+            || self.svg.iter().any(|(path, image)| image.stale(path))
+    }
+
+    fn forget_use(&mut self) {
+        self.raster
+            .values_mut()
+            .for_each(|image| image.used = false);
+        self.svg.values_mut().for_each(|image| image.used = false);
     }
 }
 
@@ -1356,30 +1429,29 @@ impl<'a> Ctx<'a> {
 
     fn image(&mut self, url: &str, alt: &str, x: f32, y: f32, w: f32) -> f32 {
         let path = (!url.contains("://")).then(|| self.dir.join(url));
-        let src = hashed(&path);
-        let img = match path {
+        let found = match path {
             None => None,
             Some(path) if is_svg(&path) => {
                 let fonts = self
                     .images
                     .fonts
                     .get_or_insert_with(|| Arc::new(svg_fonts(self.fs.db())));
-                self.images
-                    .svg
-                    .entry(path.clone())
-                    .or_insert_with(|| Svg::load(&path, fonts))
-                    .as_mut()
-                    .and_then(|svg| svg.draw(self.base / SVG_BODY, w))
+                let cached = self.images.svg.entry(path.clone()).or_default();
+                cached
+                    .refresh(&path, || Svg::load(&path, fonts))
+                    .and_then(|svg| {
+                        let img = svg.picture.draw(self.base / SVG_BODY, w)?;
+                        Some((img, hashed((&path, svg.stamp))))
+                    })
             }
-            Some(path) => self
-                .images
-                .raster
-                .entry(path.clone())
-                .or_insert_with(|| Raster::load(&path))
-                .as_mut()
-                .map(|raster| raster.fit(w)),
+            Some(path) => {
+                let cached = self.images.raster.entry(path.clone()).or_default();
+                cached
+                    .refresh(&path, || Raster::load(&path))
+                    .map(|raster| (raster.picture.fit(w), hashed((&path, raster.stamp))))
+            }
         };
-        let Some(img) = img else {
+        let Some((img, src)) = found else {
             let mut st = self.body(self.theme.muted);
             st.weight = Weight::NORMAL;
             let span = Span {
@@ -1529,6 +1601,7 @@ pub fn layout(
     width: u32,
     base: f32,
 ) -> Layout {
+    images.forget_use();
     let (mut ctx, geometry) = measure(fonts, images, dir, theme, width, base);
     let Geometry {
         column: col,
