@@ -2103,6 +2103,7 @@ mod tests {
     fn a_layout_from_recycled_buffers_matches_a_cold_one() {
         let full = |src: &str, fonts: &mut Fonts, theme: Theme, (width, base): (u32, f32)| {
             let doc = crate::doc::parse(src);
+            highlight::build(&highlight::missing(&doc));
             let dir = Path::new(".");
             layout(&doc, fonts, &mut ImageCache::new(), dir, theme, width, base)
         };

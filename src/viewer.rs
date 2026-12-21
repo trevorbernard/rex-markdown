@@ -1326,6 +1326,7 @@ mod tests {
 
     fn viewer(read: (Source, String), size: Size) -> Viewer {
         let doc = doc::parse(&read.1);
+        highlight::build(&highlight::missing(&doc));
         let config = Config::parse("animate = false");
         let replies = Replies::default();
         let mut v = Viewer::new(Tty::fake(), size, replies, config, read, doc, None);
@@ -1335,6 +1336,7 @@ mod tests {
 
     fn fixed(src: &str, size: Size) -> Viewer {
         let doc = doc::parse(src);
+        highlight::build(&highlight::missing(&doc));
         let config = Config::parse("animate = false\nwidth = fixed");
         let read = (Source::Stdin, src.to_string());
         let replies = Replies::default();
@@ -2052,6 +2054,7 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
             let read = read_source(Some(&path)).unwrap();
             let config = Config::parse(&format!("animate = false\nwidth = {width}"));
             let doc = doc::parse(&read.1);
+            highlight::build(&highlight::missing(&doc));
             let mut v = Viewer::new(
                 Tty::fake(),
                 pane(100, 30),
