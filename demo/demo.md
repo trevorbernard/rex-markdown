@@ -9,13 +9,15 @@
 Fenced code is highlighted with tree-sitter in the theme's colours, and a click copies it.
 
 ```rust
-/// Rasterize only the strips that changed since the last frame.
-fn redraw(layout: &Layout, tiles: &mut [Tile]) -> usize {
-    tiles
-        .iter_mut()
-        .filter(|tile| tile.hash != layout.hash(tile.strip))
-        .map(|tile| tile.upload(layout.draw(tile.strip)))
-        .count()
+/// Redraw only the strips that changed.
+fn redraw(page: &Layout, tiles: &mut [Tile]) {
+    for tile in tiles {
+        let key = page.key(tile.strip);
+        if tile.key != key {
+            tile.upload(page.draw(tile.strip));
+            tile.key = key;
+        }
+    }
 }
 ```
 
