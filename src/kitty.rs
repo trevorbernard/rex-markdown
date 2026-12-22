@@ -5,6 +5,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 
 const CHUNK: usize = 4096;
 
@@ -35,6 +37,12 @@ pub struct Cell {
     pub h: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Encoding {
+    Zlib,
+    Png,
+}
+
 #[derive(Clone, Copy)]
 pub enum Layer {
     Page = 0,
@@ -51,16 +59,35 @@ pub struct Placement {
     pub layer: Layer,
 }
 
-/// Transmits straight RGBA pixels as image `id`, zlib-compressed, without displaying it.
-pub fn transmit(out: &mut Vec<u8>, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
-    let mut z = ZlibEncoder::new(Vec::with_capacity(rgba.len() / 8), Compression::fast());
-    z.write_all(rgba).unwrap();
-    let packed = STANDARD.encode(z.finish().unwrap());
+/// Transmits straight RGBA pixels as image `id` without displaying it.
+pub fn transmit(
+    out: &mut Vec<u8>,
+    id: ImageId,
+    (w, h): (u32, u32),
+    rgba: &[u8],
+    encoding: Encoding,
+) {
+    let (format, packed) = match encoding {
+        Encoding::Zlib => {
+            let mut z = ZlibEncoder::new(Vec::with_capacity(rgba.len() / 8), Compression::fast());
+            z.write_all(rgba).unwrap();
+            ("f=32,o=z", z.finish().unwrap())
+        }
+        Encoding::Png => {
+            let mut png = Vec::with_capacity(rgba.len() / 2);
+            let (fast, adaptive) = (CompressionType::Fast, FilterType::Adaptive);
+            PngEncoder::new_with_quality(&mut png, fast, adaptive)
+                .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+                .unwrap();
+            ("f=100", png)
+        }
+    };
+    let packed = STANDARD.encode(packed);
     let chunks: Vec<&[u8]> = packed.as_bytes().chunks(CHUNK).collect();
     for (i, chunk) in chunks.iter().enumerate() {
         let more = (i + 1 < chunks.len()) as u8;
         if i == 0 {
-            let _ = write!(out, "\x1b_Ga=t,q=2,f=32,o=z,i={id},s={w},v={h},m={more};");
+            let _ = write!(out, "\x1b_Ga=t,q=2,{format},i={id},s={w},v={h},m={more};");
         } else {
             let _ = write!(out, "\x1b_Gm={more};");
         }
@@ -131,9 +158,15 @@ mod tests {
         let noise: Vec<u8> = (0..30_000u32)
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
-        transmit(&mut out, ImageId::new(7).unwrap(), 100, 100, &noise);
+        transmit(
+            &mut out,
+            ImageId::new(7).unwrap(),
+            (100, 75),
+            &noise,
+            Encoding::Zlib,
+        );
         let s = String::from_utf8(out).unwrap();
-        assert!(s.starts_with("\x1b_Ga=t,q=2,f=32,o=z,i=7,s=100,v=100,m=1;"));
+        assert!(s.starts_with("\x1b_Ga=t,q=2,f=32,o=z,i=7,s=100,v=75,m=1;"));
         assert!(s.contains("\x1b_Gm=0;"));
         assert!(s.split("\x1b\\").all(|p| p.len() <= CHUNK + 64));
         let chunks: Vec<(&str, &str)> = s

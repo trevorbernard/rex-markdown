@@ -1692,6 +1692,11 @@ impl Layout {
         })
     }
 
+    pub fn pictured(&self, top: u32, h: u32) -> bool {
+        self.within(top as i32, h as i32)
+            .any(|placed| matches!(placed.item, Item::Image { .. }))
+    }
+
     pub fn key(&self, top: u32, h: u32, w: u32, bg: Option<Rgb>) -> u64 {
         let mut hasher = DefaultHasher::new();
         (w, h, bg).hash(&mut hasher);

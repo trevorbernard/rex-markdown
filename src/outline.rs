@@ -5,7 +5,7 @@ use cosmic_text::Weight;
 use pulldown_cmark::HeadingLevel;
 
 use crate::canvas::{Canvas, Rgb, Rgba, solid_core};
-use crate::kitty::{self, Cell, ImageId};
+use crate::kitty::{self, Cell, Encoding, ImageId};
 use crate::layout::{self, Fonts, Heading};
 use crate::theme::Theme;
 
@@ -67,7 +67,8 @@ impl Overlay {
     }
 
     fn upload(&mut self, out: &mut Vec<u8>, drawn: Drawn, canvas: &Canvas) {
-        kitty::transmit(out, self.id, canvas.w as u32, canvas.h as u32, &canvas.data);
+        let size = (canvas.w as u32, canvas.h as u32);
+        kitty::transmit(out, self.id, size, &canvas.data, Encoding::Zlib);
         self.uploaded = Some(Uploaded { drawn, at: None });
     }
 

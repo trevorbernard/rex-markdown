@@ -12,7 +12,7 @@ use crate::canvas::Canvas;
 use crate::diff;
 use crate::doc::{self, Doc};
 use crate::highlight;
-use crate::kitty::{self, Cell, ImageId, Layer, Placement};
+use crate::kitty::{self, Cell, Encoding, ImageId, Layer, Placement};
 use crate::layout::{self, Changes, Fonts, ImageCache, Layout, TextRow};
 use crate::outline::{self, Outline};
 use crate::reveal::{Reveal, Segment};
@@ -36,6 +36,7 @@ const WARM_WAIT: Duration = Duration::from_millis(40);
 const COLOR_RETRIES: [Duration; 2] = [Duration::from_millis(1500), Duration::from_millis(4000)];
 /// How long the pane size must hold still before the page is laid out again.
 const SETTLE: Duration = Duration::from_millis(60);
+const GLIMPSE: usize = 60;
 const FLASH: Duration = Duration::from_secs(3);
 
 pub struct Opts {
@@ -67,6 +68,12 @@ struct Changing {
     stamp: Stamp,
     since: Instant,
     first: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    Top,
+    Elsewhere,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +130,7 @@ struct Viewer {
     src: String,
     doc: Doc,
     layout: Layout,
+    partial: bool,
     zoom: Zoom,
     animate: bool,
     /// The typing reveal in progress.
@@ -204,7 +212,11 @@ pub fn run(opts: Opts) -> io::Result<()> {
     v.tty.enter()?;
     // The first paint waits briefly for highlighters; later ones recolour.
     v.await_warming();
-    v.relayout();
+    let start = match opts.at {
+        Some(Share(at)) if at > 0.0 => Start::Elsewhere,
+        _ => Start::Top,
+    };
+    v.first_layout(start);
     if let Some(Share(at)) = opts.at {
         v.set_scroll(at * v.max_scroll());
     }
@@ -243,6 +255,7 @@ impl Viewer {
             src,
             doc,
             layout: Layout::default(),
+            partial: false,
             zoom: config.scale,
             animate: config.animate,
             reveal: None,
@@ -345,6 +358,22 @@ impl Viewer {
     fn await_warming(&mut self) {
         let ready = |w: &mut UnixStream| highlight::wait(w, WARM_WAIT);
         self.warming.take_if(ready);
+    }
+
+    fn first_layout(&mut self, start: Start) {
+        if start == Start::Top && self.doc.blocks.len() > GLIMPSE * 2 {
+            let rest = self.doc.blocks.split_off(GLIMPSE);
+            self.scroll = 0.0;
+            self.partial = true;
+            self.relayout();
+            if self.layout.height >= self.area_h() as f32 {
+                self.outline.relaid(self.name(), &[]);
+                self.frame();
+            }
+            self.partial = false;
+            self.doc.blocks.extend(rest);
+        }
+        self.relayout();
     }
 
     fn refresh(&mut self) {
@@ -539,10 +568,10 @@ impl Viewer {
         }
     }
 
-    fn send(&mut self, key: u64, canvas: &Canvas) -> ImageId {
+    fn send(&mut self, key: u64, canvas: &Canvas, encoding: Encoding) -> ImageId {
         let (w, h) = (canvas.w as u32, canvas.h as u32);
         let id = self.ids.alloc();
-        kitty::transmit(&mut self.out, id, w, h, &canvas.data);
+        kitty::transmit(&mut self.out, id, (w, h), &canvas.data, encoding);
         self.tiles.insert(key, id, w as u64 * h as u64);
         id
     }
@@ -558,7 +587,7 @@ impl Viewer {
         let mut canvas = Canvas::new(w, h, top as i32, None);
         self.layout
             .draw_scroller(i, &mut self.fonts, &mut canvas, left);
-        self.send(key, &canvas)
+        self.send(key, &canvas, Encoding::Zlib)
     }
 
     fn ensure_thumb(&mut self, i: usize, key: u64) -> ImageId {
@@ -568,7 +597,7 @@ impl Viewer {
         let s = &self.layout.scrollers[i];
         let mut canvas = Canvas::new(s.thumb_w() as u32, s.bar as u32, 0, None);
         s.draw_thumb(&mut canvas, 0.0, 0.0);
-        self.send(key, &canvas)
+        self.send(key, &canvas, Encoding::Zlib)
     }
 
     fn slots(&self) -> Vec<(u64, usize)> {
@@ -629,7 +658,12 @@ impl Viewer {
         let Strip { top, h, .. } = self.strips[i];
         let mut canvas = Canvas::new(self.laid.width, h, top as i32, self.theme.bg);
         self.layout.draw(&mut self.fonts, &mut canvas);
-        self.send(key, &canvas)
+        let encoding = if self.layout.pictured(top, h) {
+            Encoding::Png
+        } else {
+            Encoding::Zlib
+        };
+        self.send(key, &canvas, encoding)
     }
 
     /// How far the current layout must move right to sit centred in the pane.
@@ -745,7 +779,11 @@ impl Viewer {
             1 => "  1 change".into(),
             n => format!("  {n} changes"),
         };
-        let right = format!("{msg}{changed}  {pct:>3}% ");
+        let right = if self.partial {
+            String::new()
+        } else {
+            format!("{msg}{changed}  {pct:>3}% ")
+        };
         let pad = cols.saturating_sub(left.chars().count() + right.chars().count());
         let line: String = format!("{left}{}{right}", " ".repeat(pad))
             .chars()
@@ -799,7 +837,7 @@ impl Viewer {
         }
     }
 
-    fn load(&mut self, path: &Path) -> io::Result<()> {
+    fn load(&mut self, path: &Path, start: Start) -> io::Result<()> {
         let (source, src) = read_source(Some(path))?;
         self.source = source;
         self.changing = None;
@@ -808,7 +846,7 @@ impl Viewer {
         self.warm();
         self.baseline = diff::sources(&self.src, &self.doc);
         self.changes = Changes::default();
-        self.relayout();
+        self.first_layout(start);
         self.scroll = 0.0;
         self.rewatch();
         self.announce();
@@ -927,7 +965,7 @@ impl Viewer {
                     Source::Stdin => None,
                 };
                 if let Some(t) = target.filter(|t| Some(t) != current.as_ref()) {
-                    if self.load(&t).is_ok() {
+                    if self.load(&t, Start::Top).is_ok() {
                         self.history.clear();
                         if !self.focused {
                             let msg = format!("Showing {}", self.name());
@@ -975,7 +1013,11 @@ impl Viewer {
                 Source::File { path, .. } => Some((path.clone(), self.scroll)),
                 Source::Stdin => None,
             };
-            if self.load(&path).is_ok() {
+            let start = match anchor {
+                Some(_) => Start::Elsewhere,
+                None => Start::Top,
+            };
+            if self.load(&path, start).is_ok() {
                 self.history.extend(back);
                 if let Some(y) = anchor
                     .map(doc::percent_decoded)
@@ -1179,7 +1221,7 @@ impl Viewer {
             Event::Char('0') => self.rezoom(Zoom::ONE),
             Event::Char('h') | Event::Backspace => {
                 if let Some((p, scroll)) = self.history.pop()
-                    && self.load(&p).is_ok()
+                    && self.load(&p, Start::Elsewhere).is_ok()
                 {
                     self.set_scroll(scroll);
                 }
@@ -1610,12 +1652,14 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
                 self.placed.remove(&(p.id, p.p));
             }
             let mut loading: Option<(u32, u32, u32, String)> = None;
+            let mut png = false;
             let mut moves = placements(sent).into_iter();
             for part in sent.split("\x1b_G").skip(1) {
                 let command = part.split("\x1b\\").next().unwrap();
                 let (keys, payload) = command.split_once(';').unwrap_or((command, ""));
                 let f = fields(command);
                 if keys.starts_with("a=t,") {
+                    png = keys.contains("f=100");
                     loading = Some((f["i"] as u32, f["s"] as u32, f["v"] as u32, String::new()));
                 }
                 if keys.starts_with("a=t,") || keys.starts_with("m=") {
@@ -1623,9 +1667,17 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
                     if f["m"] == 0 {
                         let (id, w, h, packed) = loading.take().unwrap();
                         let mut rgba = Vec::new();
-                        ZlibDecoder::new(&STANDARD.decode(packed).unwrap()[..])
-                            .read_to_end(&mut rgba)
-                            .unwrap();
+                        let packed = STANDARD.decode(packed).unwrap();
+                        if png {
+                            rgba = image::load_from_memory(&packed)
+                                .unwrap()
+                                .into_rgba8()
+                                .into_raw();
+                        } else {
+                            ZlibDecoder::new(&packed[..])
+                                .read_to_end(&mut rgba)
+                                .unwrap();
+                        }
                         assert_eq!(rgba.len() as u32, w * h * 4);
                         self.images.insert(id, (w, h, rgba));
                         self.placed.retain(|(i, _), _| *i != id);
@@ -2593,6 +2645,30 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         v.relayout();
         assert!(!v.images.rasters.finish());
         assert!(!v.images.stale());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_document_shows_its_top_before_the_rest_is_laid_out() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let page = paragraphs(400).join("\n\n");
+        std::fs::write(&path, format!("# One\n\n# Two\n\n{page}")).unwrap();
+        let mut v = viewer((Source::Stdin, "x".into()), pane(100, 30));
+        v.load(&path, Start::Top).unwrap();
+        let early = sent(&mut v);
+        let screen = &mut Screen::default();
+        screen.apply(&early);
+        assert!(screen.layer(0, 1000, 580) == direct(&mut v));
+        assert!(!early.contains('%') && !early.contains("z=2"));
+        assert_eq!(v.doc.blocks.len(), 402);
+        let whole = shows_the_page(&mut v, screen, "whole");
+        assert_eq!(uploads(&whole, 1000), []);
+        assert!(whole.contains("  0%") && whole.contains("z=2"));
+
+        v.load(&path, Start::Elsewhere).unwrap();
+        assert_eq!(tiles(&sent(&mut v)), []);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
