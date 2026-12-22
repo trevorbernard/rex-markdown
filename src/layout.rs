@@ -1,13 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
-    PhysicalGlyph, Renderer, Shaping, Style, SwashCache, UnderlineStyle, Weight, Wrap, fontdb,
-    render_decoration,
+    Align, Attrs, Color, Family, FeatureTag, FontFeatures, FontSystem, Metrics, PhysicalGlyph,
+    Renderer, Style, SwashCache, UnderlineStyle, Weight, Wrap, fontdb, render_decoration,
 };
 use image::RgbaImage;
 use pulldown_cmark::{Alignment, BlockQuoteKind, HeadingLevel};
@@ -16,14 +14,21 @@ use crate::canvas::{Canvas, Rgb, Rgba, luma, opaque};
 use crate::doc::{Block, Doc, Row, Span, SpanStyle, local_path, slug};
 use crate::highlight::{self, Lang};
 use crate::raster::{Rasters, Shown, downscale};
+use crate::text::{self, Sizes, Text};
 use crate::theme::{Measure, Theme};
 use crate::watch::Stamp;
 
 pub struct Fonts {
     pub fs: FontSystem,
     pub cache: SwashCache,
-    spare: HashMap<u64, Vec<Buffer>>,
-    reused: bool,
+    spare: HashMap<u64, Vec<Text>>,
+    tally: Tally,
+}
+
+#[derive(Default)]
+struct Tally {
+    reused: usize,
+    shaped: usize,
 }
 
 impl Fonts {
@@ -69,7 +74,7 @@ impl Fonts {
             fs: FontSystem::new_with_locale_and_db(locale, db),
             cache: SwashCache::new(),
             spare: HashMap::new(),
-            reused: false,
+            tally: Tally::default(),
         }
     }
 
@@ -79,33 +84,14 @@ impl Fonts {
             _ => None,
         });
         for text in placed.chain(old.scrollers.into_iter().map(|s| s.buf)) {
-            self.spare.entry(text.key).or_default().push(text.buf);
+            self.spare.entry(text.key()).or_default().push(text);
         }
     }
 
     pub fn trim(&mut self) {
-        if !std::mem::take(&mut self.reused) {
+        if std::mem::take(&mut self.tally).reused == 0 {
             self.fs.shape_run_cache.trim(1);
         }
-    }
-}
-
-struct Shaped {
-    key: u64,
-    buf: Buffer,
-}
-
-impl Deref for Shaped {
-    type Target = Buffer;
-
-    fn deref(&self) -> &Buffer {
-        &self.buf
-    }
-}
-
-impl DerefMut for Shaped {
-    fn deref_mut(&mut self) -> &mut Buffer {
-        &mut self.buf
     }
 }
 
@@ -281,7 +267,7 @@ enum Item {
     Text {
         x: f32,
         y: f32,
-        buf: Shaped,
+        buf: Text,
         color: Rgb,
     },
     Rect {
@@ -327,14 +313,14 @@ impl Item {
         let bits = f32::to_bits;
         match self {
             Item::Text { x, y, buf, color } => {
-                let (metrics, (width, _)) = (buf.metrics(), buf.size());
-                let size = [metrics.font_size, metrics.line_height].map(bits);
+                let Sizes { body, code } = buf.sizes();
+                let size = [body.font_size, body.line_height, code].map(bits);
                 (
                     0u8,
                     [*x, *y].map(bits),
-                    buf.key,
+                    buf.key(),
                     size,
-                    width.map(bits),
+                    buf.wrap_width().map(bits),
                     color,
                 )
                     .hash(hasher);
@@ -432,7 +418,7 @@ pub struct Scroller {
     /// Top and thickness of the scrollbar track below the text.
     pub bar_y: f32,
     pub bar: f32,
-    buf: Shaped,
+    buf: Text,
     color: Rgb,
 }
 
@@ -538,8 +524,8 @@ const BREAKOUT: f32 = 1.45;
 
 struct Ctx<'a> {
     fs: &'a mut FontSystem,
-    spare: &'a mut HashMap<u64, Vec<Buffer>>,
-    reused: &'a mut bool,
+    spare: &'a mut HashMap<u64, Vec<Text>>,
+    tally: &'a mut Tally,
     images: &'a mut ImageCache,
     dir: &'a Path,
     theme: Theme,
@@ -565,17 +551,6 @@ fn color(c: Rgb) -> Color {
     Color::rgb(c[0], c[1], c[2])
 }
 
-pub fn buf_height(buf: &Buffer) -> f32 {
-    buf.layout_runs()
-        .last()
-        .map(|r| r.line_top + r.line_height)
-        .unwrap_or(0.0)
-}
-
-pub fn buf_width(buf: &Buffer) -> f32 {
-    buf.layout_runs().map(|r| r.line_w).fold(0.0, f32::max)
-}
-
 #[derive(Clone, Copy)]
 struct TextStyle {
     size: f32,
@@ -597,21 +572,17 @@ fn display_tracking(scale: f32) -> f32 {
 }
 
 /// x-height and cap height, per em, of the face that set the first glyph.
-fn face_metrics(fs: &mut FontSystem, buf: &Buffer) -> Option<(f32, f32)> {
-    let g = buf.layout_runs().next()?.glyphs.first()?;
+fn face_metrics(fs: &mut FontSystem, buf: &Text) -> Option<(f32, f32)> {
+    let g = buf.runs().next()?.glyphs.first()?;
     let font = fs.get_font(g.font_id, g.font_weight)?;
     let m = font.as_swash().metrics(&[]);
     let em = m.units_per_em as f32;
     (m.x_height > 0.0 && m.cap_height > 0.0).then(|| (m.x_height / em, m.cap_height / em))
 }
 
-fn line_count(buf: &Buffer) -> usize {
-    buf.layout_runs().count()
-}
-
 /// Words on the last line, to catch a lone word left on its own.
-fn last_line_words(buf: &Buffer) -> usize {
-    let Some(run) = buf.layout_runs().last() else {
+fn last_line_words(buf: &Text) -> usize {
+    let Some(run) = buf.runs().last() else {
         return 0;
     };
     let (Some(a), Some(b)) = (run.glyphs.first(), run.glyphs.last()) else {
@@ -641,8 +612,11 @@ impl<'a> Ctx<'a> {
         st: TextStyle,
         w: Option<f32>,
         align: Option<Align>,
-    ) -> Shaped {
-        let metrics = Metrics::new(st.size, (st.size * st.line).round());
+    ) -> Text {
+        let sizes = Sizes {
+            body: Metrics::new(st.size, (st.size * st.line).round()),
+            code: st.size * self.code_scale,
+        };
         let family = if st.mono {
             Family::Monospace
         } else if st.heading {
@@ -679,7 +653,6 @@ impl<'a> Ctx<'a> {
                 a = a
                     .family(Family::Monospace)
                     .letter_spacing(0.0)
-                    .metrics(Metrics::new(st.size * self.code_scale, metrics.line_height))
                     .color(color(theme.code_fg))
                     .metadata(META_CODE);
             }
@@ -696,40 +669,31 @@ impl<'a> Ctx<'a> {
             if s.style.code {
                 // The chip's padding: narrow no-break spaces inside the span,
                 // so the word spaces either side stay clear of it.
-                let pad = a.clone().family(family).metrics(metrics);
+                let pad = a.clone().family(family);
                 pieces.push((CHIP_PAD, pad.clone()));
-                pieces.push((s.text.as_str(), a));
+                pieces.push((s.text.as_str(), text::code_sized(a)));
                 pieces.push((CHIP_PAD, pad));
             } else {
                 pieces.push((s.text.as_str(), a));
             }
         }
-        let mut hasher = DefaultHasher::new();
-        align.map(|a| std::mem::discriminant(&a)).hash(&mut hasher);
-        defaults.hash(&mut hasher);
-        pieces.hash(&mut hasher);
-        let key = hasher.finish();
-        if let Some(mut buf) = self.spare.get_mut(&key).and_then(Vec::pop) {
-            *self.reused = true;
-            buf.set_metrics_and_size(metrics, w, None);
-            buf.shape_until_scroll(self.fs, false);
-            return Shaped { key, buf };
+        let key = text::key(&pieces, &defaults, align);
+        if let Some(mut text) = self.spare.get_mut(&key).and_then(Vec::pop) {
+            self.tally.reused += 1;
+            text.resize(sizes, w);
+            return text;
         }
-        let mut buf = Buffer::new(self.fs, metrics);
-        buf.set_size(w, None);
-        buf.set_wrap(Wrap::WordOrGlyph);
-        buf.set_tab_width(4);
-        buf.set_rich_text(pieces, &defaults, Shaping::Advanced, align);
-        buf.shape_until_scroll(self.fs, false);
-        Shaped { key, buf }
+        self.tally.shaped += 1;
+        let wrap = Wrap::WordOrGlyph;
+        Text::shape(self.fs, pieces, &defaults, align, wrap, sizes, w)
     }
 
     /// Places a shaped buffer, adding inline-code backgrounds and link hit boxes.
-    fn place(&mut self, buf: Shaped, x: f32, y: f32, color: Rgb) -> f32 {
-        let h = buf_height(&buf);
+    fn place(&mut self, buf: Text, x: f32, y: f32, color: Rgb) -> f32 {
+        let h = buf.height();
         let pad = self.base * 0.18;
         let mut rects = Vec::new();
-        for run in buf.layout_runs() {
+        for run in buf.runs() {
             let mut seg: Option<(usize, f32, f32)> = None;
             let glyphs = run.glyphs.iter().map(|g| (g.metadata, g.x, g.x + g.w));
             for (meta, x0, x1) in glyphs.chain(std::iter::once((0, 0.0, 0.0))) {
@@ -776,17 +740,15 @@ impl<'a> Ctx<'a> {
     /// Body text, re-wrapped slightly narrower when that saves a lone last word.
     fn text(&mut self, spans: &[Span], x: f32, y: f32, w: f32, st: TextStyle) -> f32 {
         let mut buf = self.shape(spans, st, Some(w), None);
-        let lines = line_count(&buf);
+        let lines = buf.line_count();
         if lines >= 2 && last_line_words(&buf) == 1 {
             for f in [0.96, 0.92] {
-                buf.set_size(Some(w * f), None);
-                buf.shape_until_scroll(self.fs, false);
-                if line_count(&buf) == lines && last_line_words(&buf) >= 2 {
+                buf.rewrap(w * f);
+                if buf.line_count() == lines && last_line_words(&buf) >= 2 {
                     return self.place(buf, x, y, st.color);
                 }
             }
-            buf.set_size(Some(w), None);
-            buf.shape_until_scroll(self.fs, false);
+            buf.rewrap(w);
         }
         self.place(buf, x, y, st.color)
     }
@@ -794,21 +756,19 @@ impl<'a> Ctx<'a> {
     /// Headings wrap to even lines instead of a full line and a stub.
     fn balanced(&mut self, spans: &[Span], x: f32, y: f32, w: f32, st: TextStyle) -> f32 {
         let mut buf = self.shape(spans, st, Some(w), None);
-        let lines = line_count(&buf);
+        let lines = buf.line_count();
         if lines >= 2 {
             let (mut lo, mut hi) = (w * 0.4, w);
             for _ in 0..8 {
                 let mid = (lo + hi) / 2.0;
-                buf.set_size(Some(mid), None);
-                buf.shape_until_scroll(self.fs, false);
-                if line_count(&buf) > lines {
+                buf.rewrap(mid);
+                if buf.line_count() > lines {
                     lo = mid
                 } else {
                     hi = mid
                 }
             }
-            buf.set_size(Some(hi.ceil()), None);
-            buf.shape_until_scroll(self.fs, false);
+            buf.rewrap(hi.ceil());
         }
         self.place(buf, x, y, st.color)
     }
@@ -1060,7 +1020,7 @@ impl<'a> Ctx<'a> {
         // Code keeps its line structure: it breaks out of the measure, and
         // what still doesn't fit scrolls sideways.
         let buf = self.shape(&span, st, None, None);
-        let natural = buf_width(&buf);
+        let natural = buf.width();
         let (x, w) = self.breakout(x, w, natural.ceil() + 2.0 * pad);
         let avail = w - 2.0 * pad;
         let scrolls = natural > avail;
@@ -1071,7 +1031,7 @@ impl<'a> Ctx<'a> {
         } else {
             0.0
         };
-        let h = buf_height(&buf) + 2.0 * pad + below;
+        let h = buf.height() + 2.0 * pad + below;
         if let Some(bg) = bg {
             self.out.codes.push(CodeBlock {
                 x,
@@ -1114,7 +1074,7 @@ impl<'a> Ctx<'a> {
                 x: sx,
                 y: self.origin + (y + pad).round(),
                 w: sw,
-                h: buf_height(&buf).ceil(),
+                h: buf.height().ceil(),
                 content_w: natural.ceil(),
                 text: hashed(code),
                 key: hasher.finish(),
@@ -1280,7 +1240,7 @@ impl<'a> Ctx<'a> {
         if ncols == 0 {
             return y;
         }
-        let mut cells: Vec<Vec<Shaped>> = Vec::new();
+        let mut cells: Vec<Vec<Text>> = Vec::new();
         let mut natural = vec![0.0f32; ncols];
         for (r, row) in rows.iter().enumerate() {
             let mut st = self.body(fg);
@@ -1297,7 +1257,7 @@ impl<'a> Ctx<'a> {
                     _ => None,
                 };
                 let buf = self.shape(spans, st, None, align);
-                *nat = nat.max(buf_width(&buf).ceil() + 2.0 * px);
+                *nat = nat.max(buf.width().ceil() + 2.0 * px);
                 bufs.push(buf);
             }
             cells.push(bufs);
@@ -1312,9 +1272,8 @@ impl<'a> Ctx<'a> {
             let mut shaped = Vec::new();
             let mut row_h: f32 = 0.0;
             for (c, mut buf) in bufs.into_iter().enumerate() {
-                buf.set_size(Some(widths[c] - 2.0 * px), None);
-                buf.shape_until_scroll(self.fs, false);
-                row_h = row_h.max(buf_height(&buf));
+                buf.rewrap(widths[c] - 2.0 * px);
+                row_h = row_h.max(buf.height());
                 shaped.push(buf);
             }
             let rh = row_h + 2.0 * py;
@@ -1486,7 +1445,7 @@ fn measure<'a>(
     let mut ctx = Ctx {
         fs: &mut fonts.fs,
         spare: &mut fonts.spare,
-        reused: &mut fonts.reused,
+        tally: &mut fonts.tally,
         images,
         dir,
         theme,
@@ -1524,8 +1483,8 @@ fn measure<'a>(
     }
     let base = ctx.base;
     let probe = ctx.shape(sample, ctx.body(theme.fg), None, None);
-    let ch = buf_width(&probe) / sample[0].text.chars().count() as f32;
-    ctx.baseline = probe.layout_runs().next().map_or(base, |r| r.line_y);
+    let ch = probe.width() / sample[0].text.chars().count() as f32;
+    ctx.baseline = probe.runs().next().map_or(base, |r| r.line_y);
     let col = match theme.measure {
         Measure::Full => avail.round(),
         Measure::Chars(n) => avail.min((ch * n).round()),
@@ -1605,10 +1564,10 @@ pub fn layout(
 
 /// Draws a shaped buffer with its top-left at (x, y), in canvas coordinates
 /// offset by `canvas.y0`.
-pub fn draw_text(fonts: &mut Fonts, canvas: &mut Canvas, x: f32, y: f32, buf: &Buffer, color: Rgb) {
+pub fn draw_text(fonts: &mut Fonts, canvas: &mut Canvas, x: f32, y: f32, buf: &Text, color: Rgb) {
     let (top, bottom) = (canvas.y0 as f32, (canvas.y0 + canvas.h) as f32);
     let def = Color::rgb(color[0], color[1], color[2]);
-    for run in buf.layout_runs() {
+    for run in buf.runs() {
         if y + run.line_top > bottom || y + run.line_top + run.line_height < top {
             continue;
         }
@@ -1635,22 +1594,31 @@ pub fn draw_text(fonts: &mut Fonts, canvas: &mut Canvas, x: f32, y: f32, buf: &B
 }
 
 /// One line of UI text in the body face, cut with an ellipsis to fit `max_w`.
-pub fn label(fonts: &mut Fonts, text: &str, size: f32, weight: Weight, max_w: f32) -> Buffer {
+pub fn label(fonts: &mut Fonts, text: &str, size: f32, weight: Weight, max_w: f32) -> Text {
     let shape = |fs: &mut FontSystem, t: &str| {
-        let mut buf = Buffer::new(fs, Metrics::new(size, (size * 1.3).round()));
-        buf.set_wrap(Wrap::None);
+        let sizes = Sizes {
+            body: Metrics::new(size, (size * 1.3).round()),
+            code: size,
+        };
         let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
-        buf.set_text(t, &attrs, Shaping::Advanced, None);
-        buf.shape_until_scroll(fs, false);
-        buf
+        Text::shape(
+            fs,
+            vec![(t, attrs.clone())],
+            &attrs,
+            None,
+            Wrap::None,
+            sizes,
+            None,
+        )
     };
+
     let buf = shape(&mut fonts.fs, text);
-    if buf_width(&buf) <= max_w {
+    if buf.width() <= max_w {
         return buf;
     }
-    let ell = buf_width(&shape(&mut fonts.fs, "…"));
+    let ell = shape(&mut fonts.fs, "…").width();
     let cut = buf
-        .layout_runs()
+        .runs()
         .next()
         .and_then(|run| {
             run.glyphs
@@ -1810,7 +1778,7 @@ impl Layout {
                 continue;
             }
             let y = placed.origin + y;
-            for run in buf.layout_runs() {
+            for run in buf.runs() {
                 let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
                     continue;
                 };
@@ -2022,13 +1990,14 @@ mod tests {
             },
             |item| {
                 if let Item::Text { buf, .. } = item {
-                    let metrics = buf.metrics();
-                    buf.set_metrics(Metrics::new(metrics.font_size + 1.0, metrics.line_height));
+                    let mut sizes = buf.sizes();
+                    sizes.body.font_size += 1.0;
+                    buf.resize(sizes, buf.wrap_width());
                 }
             },
             |item| {
                 if let Item::Text { buf, .. } = item {
-                    buf.set_size(Some(77.0), None);
+                    buf.rewrap(77.0);
                 }
             },
             |item| {
@@ -2200,13 +2169,19 @@ mod tests {
             let theme = config.theme(None, None);
             let mut fonts = config.fonts();
             let before = full(old, &mut fonts, theme, from);
-            assert!(!fonts.reused);
+            assert_eq!(fonts.tally.reused, 0);
             fonts.recycle(before);
+            fonts.tally = Tally::default();
+            geometry(&mut fonts, theme, to.0, to.1);
+            let probes = std::mem::take(&mut fonts.tally).shaped;
             let warm = full(new, &mut fonts, theme, to);
-            assert!(fonts.reused && fonts.spare.is_empty(), "{from:?} to {to:?}");
+            assert!(fonts.tally.reused > 0 && fonts.spare.is_empty());
+            if old == new {
+                assert_eq!(fonts.tally.shaped, probes, "{from:?} to {to:?}");
+            }
             let mut fresh = config.fonts();
             let cold = full(new, &mut fresh, theme, to);
-            assert!(!fresh.reused);
+            assert_eq!(fresh.tally.reused, 0);
             assert_eq!(warm.height, cold.height, "{from:?} to {to:?}");
             assert_eq!(warm.tops, cold.tops, "{from:?} to {to:?}");
             assert_eq!(warm.text_rows(None), cold.text_rows(None));

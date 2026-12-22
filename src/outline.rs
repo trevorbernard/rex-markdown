@@ -7,6 +7,7 @@ use pulldown_cmark::HeadingLevel;
 use crate::canvas::{Canvas, Rgb, Rgba, solid_core};
 use crate::kitty::{self, Cell, Encoding, ImageId};
 use crate::layout::{self, Fonts, Heading};
+use crate::text::Text;
 use crate::theme::Theme;
 
 /// Deepest heading level shown.
@@ -427,13 +428,13 @@ impl Outline {
             Weight::NORMAL,
             max_w,
         );
-        let count_w = layout::buf_width(&count);
+        let count_w = count.width();
         let title_room = max_w - title_x - count_w - pad * 2.5;
         let title = layout::label(fonts, &self.title, size, Weight::NORMAL, title_room);
         let text_w = labels
             .iter()
-            .map(|(d, buf)| text_x + d * indent + layout::buf_width(buf) + pad * 1.5)
-            .chain([title_x + layout::buf_width(&title) + count_w + pad * 2.5])
+            .map(|(d, buf)| text_x + d * indent + buf.width() + pad * 1.5)
+            .chain([title_x + title.width() + count_w + pad * 2.5])
             .fold(0.0, f32::max);
         let w = text_w.clamp(b * 8.0, max_w).round();
         let head_h = row_h;
@@ -534,7 +535,7 @@ impl Outline {
                 ct,
                 chev_c,
             );
-            let ty = |buf| hy + ((head_h - layout::buf_height(buf)) / 2.0).round();
+            let ty = |buf: &Text| hy + ((head_h - buf.height()) / 2.0).round();
             layout::draw_text(
                 fonts,
                 &mut c,
@@ -575,7 +576,7 @@ impl Outline {
                 } else {
                     theme.muted
                 };
-                let ty = ry + ((row_h - layout::buf_height(buf)) / 2.0).round();
+                let ty = ry + ((row_h - buf.height()) / 2.0).round();
                 layout::draw_text(fonts, &mut c, ox + text_x + depth * indent, ty, buf, color);
             }
             self.panel_image.upload(out, drawn, &c);

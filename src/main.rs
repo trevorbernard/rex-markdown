@@ -9,6 +9,7 @@ mod raster;
 mod reveal;
 mod rex;
 mod term;
+mod text;
 mod theme;
 mod tiles;
 mod viewer;
