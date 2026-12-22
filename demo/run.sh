@@ -59,7 +59,9 @@ save '/^- \[x\] Reload the moment/i\
 2. **Lay out** the page again, but keep every tile whose pixels came out the same as before.\
 3. **Reveal** the rows that changed, left to right, and draw a bar beside each changed block.\
 '
-sleep 2.4
+sleep 1.6
+wheel 6
+sleep 0.6
 save 's/^- \[ \] Type the new text/- [x] Type the new text/'
 sleep 0.9
 save 's/^- \[ \] Mark what changed/- [x] Mark what changed/'
