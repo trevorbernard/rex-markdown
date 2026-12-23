@@ -299,6 +299,7 @@ enum Item {
         y: i32,
         img: Arc<RgbaImage>,
         src: u64,
+        draft: bool,
     },
 }
 
@@ -349,8 +350,14 @@ impl Item {
                 t,
                 color,
             } => (3u8, [*x0, *y0, *x1, *y1, *t].map(bits), color).hash(hasher),
-            Item::Image { x, y, img, src } => {
-                (4u8, x, y, src, img.dimensions()).hash(hasher);
+            Item::Image {
+                x,
+                y,
+                img,
+                src,
+                draft,
+            } => {
+                (4u8, x, y, src, draft, img.dimensions()).hash(hasher);
             }
         }
     }
@@ -1350,12 +1357,12 @@ impl<'a> Ctx<'a> {
                     .refresh(&path, || Svg::load(&path, fonts))
                     .and_then(|svg| {
                         let img = svg.picture.draw(self.base / SVG_BODY, w)?;
-                        Some((img, hashed((&path, svg.stamp))))
+                        Some((img, hashed((&path, svg.stamp)), false))
                     })
             }
             Some(path) => match self.images.rasters.fit(&path, w) {
                 Some(Shown::Picture { img, stamp, draft }) => {
-                    Some((img, hashed((&path, stamp, draft))))
+                    Some((img, hashed((&path, stamp)), draft))
                 }
                 Some(Shown::Blank { w, h }) => {
                     let (w, h) = (w as f32, h as f32);
@@ -1374,7 +1381,7 @@ impl<'a> Ctx<'a> {
             },
         };
 
-        let Some((img, src)) = found else {
+        let Some((img, src, draft)) = found else {
             let mut st = self.body(self.theme.muted);
             st.weight = Weight::NORMAL;
             let span = Span {
@@ -1397,6 +1404,7 @@ impl<'a> Ctx<'a> {
                 y: y as i32,
                 img,
                 src,
+                draft,
             },
         );
         y + h
@@ -1658,6 +1666,11 @@ impl Layout {
         (self.items.iter().chain(&self.marks)).filter(move |placed| {
             placed.origin + placed.bottom >= top && placed.origin + placed.top <= bottom
         })
+    }
+
+    pub fn drafted(&self, top: u32, h: u32) -> bool {
+        self.within(top as i32, h as i32)
+            .any(|placed| matches!(placed.item, Item::Image { draft: true, .. }))
     }
 
     pub fn pictured(&self, top: u32, h: u32) -> bool {

@@ -37,6 +37,7 @@ const COLOR_RETRIES: [Duration; 2] = [Duration::from_millis(1500), Duration::fro
 /// How long the pane size must hold still before the page is laid out again.
 const SETTLE: Duration = Duration::from_millis(60);
 const GLIMPSE: usize = 60;
+const HOLD: Duration = Duration::from_millis(500);
 const FLASH: Duration = Duration::from_secs(3);
 
 pub struct Opts {
@@ -144,6 +145,7 @@ struct Viewer {
     /// Width and base size the current layout was made for.
     laid: Laid,
     relayout_at: Option<Instant>,
+    held_until: Option<Instant>,
     /// Row the status line was last drawn on.
     status_row: Option<u16>,
     history: Vec<(PathBuf, f32)>,
@@ -270,6 +272,7 @@ impl Viewer {
                 base: 0.0,
             },
             relayout_at: None,
+            held_until: None,
             status_row: None,
             history: Vec::new(),
             focused: followed.is_none(),
@@ -378,7 +381,9 @@ impl Viewer {
 
     fn refresh(&mut self) {
         let (reveal, height) = (self.reveal.take(), self.layout.height);
+        let held = self.held_until;
         self.relayout();
+        self.held_until = self.held_until.map(|new| held.unwrap_or(new));
         self.reveal = reveal.filter(|_| self.layout.height == height);
     }
 
@@ -433,7 +438,25 @@ impl Viewer {
             .unwrap_or(self.scroll)
             .clamp(0.0, self.max_scroll())
             .round();
+        let drafted = self.visible().any(|i| self.drafted(i));
+        self.held_until = drafted.then(|| Instant::now() + HOLD);
         self.dirty = true;
+    }
+
+    fn drafted(&self, i: usize) -> bool {
+        let Strip { top, h, .. } = self.strips[i];
+        self.layout.drafted(top, h)
+    }
+
+    fn held(&self) -> bool {
+        self.held_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn paint(&mut self) {
+        if self.dirty && !self.held() {
+            self.frame();
+            self.dirty = false;
+        }
     }
 
     fn resize(&mut self, size: Size) {
@@ -444,7 +467,11 @@ impl Viewer {
         }
         self.scroll = self.scroll.min(self.max_scroll());
         self.dirty = true;
-        self.relayout_at = Some(Instant::now() + SETTLE);
+        let settles = Instant::now() + SETTLE;
+        self.relayout_at = Some(settles);
+        if self.held() {
+            self.held_until = Some(settles + HOLD);
+        }
     }
 
     /// After a resize: a page with a transparent background whose column
@@ -806,7 +833,7 @@ impl Viewer {
         let (mut above, mut below) = (None, None);
         for i in self.span(top.saturating_sub(area * 2), top + area * 3) {
             let key = self.key(i);
-            if self.tiles.get(key).is_some() || self.tiles.refused(key) {
+            if self.tiles.get(key).is_some() || self.tiles.refused(key) || self.drafted(i) {
                 continue;
             }
             if i < visible.start {
@@ -848,6 +875,7 @@ impl Viewer {
         self.baseline = diff::sources(&self.src, &self.doc);
         self.changes = Changes::default();
         self.first_layout(start);
+        self.held_until = None;
         self.scroll = 0.0;
         self.rewatch();
         self.announce();
@@ -1313,10 +1341,7 @@ impl Viewer {
         let mut pending = Vec::new();
         let mut last_poll = Instant::now();
         loop {
-            if self.dirty {
-                self.frame();
-                self.dirty = false;
-            }
+            self.paint();
             let idle = self.relayout_at.is_none() && !self.tty.wait(Duration::ZERO);
             let timeout = if self.prefetch(idle) {
                 Duration::ZERO
@@ -1326,7 +1351,8 @@ impl Viewer {
                 } else {
                     self.poll_every()
                 };
-                let next = [self.relayout_at, self.ask_colors.last().copied()];
+                let held = self.held_until.filter(|_| self.dirty);
+                let next = [self.relayout_at, self.ask_colors.last().copied(), held];
                 next.into_iter().flatten().fold(poll, |d, t| {
                     d.min(t.saturating_duration_since(Instant::now()))
                 })
@@ -2615,8 +2641,10 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         settled(&mut v);
         let (tops, height) = (v.layout.tops.clone(), v.layout.height);
         assert!(red(&mut v) > all / 2);
-        shows_the_page(&mut v, screen, "narrower, stretched");
+        v.paint();
+        assert_eq!(sent(&mut v), "");
         arrive(&mut v);
+        assert!(v.dirty && !v.held());
         shows_the_page(&mut v, screen, "narrower, scaled");
         assert_eq!((&v.layout.tops, v.layout.height), (&tops, height));
 
@@ -2625,6 +2653,22 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         assert!(!v.images.rasters.finish());
         let back = shows_the_page(&mut v, screen, "a width seen before");
         assert_eq!(uploads(&back, 1000), []);
+
+        v.resize(pane(90, 30));
+        settled(&mut v);
+        assert!(v.held());
+        v.resize(pane(70, 30));
+        assert!(v.held());
+        settled(&mut v);
+        v.held_until = Some(Instant::now());
+        shows_the_page(&mut v, screen, "narrower, stretched");
+        while v.images.rasters.finish() {
+            v.refresh();
+        }
+        let (tops, height) = (v.layout.tops.clone(), v.layout.height);
+        assert!(!v.held());
+        shows_the_page(&mut v, screen, "narrower, scaled late");
+        assert_eq!((&v.layout.tops, v.layout.height), (&tops, height));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2726,5 +2770,30 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         v.frame();
         screen.apply(&sent(&mut v));
         assert_eq!(panel(&screen), []);
+    }
+
+    #[test]
+    fn a_stretched_picture_out_of_view_is_neither_waited_for_nor_sent() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-below-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        let above = paragraphs(20).join("\n\n");
+        std::fs::write(&path, format!("{above}\n\n![big](big.png)\n")).unwrap();
+        image::RgbaImage::from_pixel(3000, 900, image::Rgba([255, 0, 0, 255]))
+            .save(dir.join("big.png"))
+            .unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        arrive(&mut v);
+        v.frame();
+        v.resize(pane(80, 30));
+        settled(&mut v);
+        assert!(!v.held());
+        v.paint();
+        while v.prefetch(true) {}
+        assert!(!sent(&mut v).contains("f=100"));
+        arrive(&mut v);
+        while v.prefetch(true) {}
+        assert!(sent(&mut v).contains("f=100"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
