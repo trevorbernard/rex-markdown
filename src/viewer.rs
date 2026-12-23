@@ -243,7 +243,7 @@ impl Viewer {
         let baseline = diff::sources(&src, &doc);
         let pid = (std::process::id() & 0xffff) << 12;
         let mut ids = Ids::new(ImageId::new(pid | 1).unwrap_or(ImageId::FIRST));
-        let (rail, panel) = (ids.alloc(), ids.alloc());
+        let outline = Outline::new(&mut ids);
         Viewer {
             tty,
             fonts: config.fonts(),
@@ -280,7 +280,7 @@ impl Viewer {
             resume_at: None,
             out: Vec::new(),
             dirty: true,
-            outline: Outline::new(rail, panel),
+            outline,
             baseline,
             changes: Changes::default(),
             watch: Watch::new(),
@@ -747,6 +747,7 @@ impl Viewer {
         let current = self.current_heading();
         self.outline.draw(
             &mut self.out,
+            &mut self.ids,
             &mut self.fonts,
             &self.theme,
             &self.layout.headings,
@@ -2670,5 +2671,60 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         v.load(&path, Start::Elsewhere).unwrap();
         assert_eq!(tiles(&sent(&mut v)), []);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn panel(screen: &Screen) -> Vec<(i32, u32, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for p in screen.placed.values().filter(|p| p.z > 2) {
+            let (iw, ih, rgba) = &screen.images[&p.id];
+            let [sx, sy, sw, sh] = p.src;
+            assert!(sx + sw <= *iw && sy + sh <= *ih, "{p:?} of {iw}x{ih}");
+            for row in 0..sh {
+                let from = (((sy + row) * iw + sx) * 4) as usize;
+                let pixels = rgba[from..from + (sw * 4) as usize].to_vec();
+                out.push((p.z, p.py + row, p.px, pixels));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn moving_through_the_outline_moves_the_pixels_it_has() {
+        let src: String = (0..60)
+            .map(|i| format!("## Heading {i}\n\nText.\n\n"))
+            .collect();
+        let open = |sel: usize| {
+            let mut v = viewer((Source::Stdin, src.clone()), pane(100, 30));
+            assert!(v.outline.open(sel));
+            v.frame();
+            let mut screen = Screen::default();
+            screen.apply(&sent(&mut v));
+            (v, screen)
+        };
+        let (mut v, mut screen) = open(20);
+        let mut step = |v: &mut Viewer, key: char| {
+            assert!(v.handle(Event::Char(key)).is_continue());
+            v.frame();
+            let sent = sent(v);
+            screen.apply(&sent);
+            assert_eq!(panel(&screen), panel(&open(v.outline.sel().unwrap()).1));
+            transmits(&sent).len()
+        };
+        let down: Vec<usize> = (0..16).map(|_| step(&mut v, 'j')).collect();
+        assert_eq!(down.iter().sum::<usize>(), 2, "{down:?}");
+        assert_eq!(step(&mut v, 'k'), 0);
+
+        let lost = *(screen.placed.values().find(|p| p.z == 5).map(|p| &p.id)).unwrap();
+        assert!(
+            v.handle(Event::ImageGone(ImageId::new(lost).unwrap()))
+                .is_continue()
+        );
+        v.frame();
+        assert_eq!(transmits(&sent(&mut v)).len(), 1);
+        assert!(v.handle(Event::Esc).is_continue());
+        v.frame();
+        screen.apply(&sent(&mut v));
+        assert_eq!(panel(&screen), []);
     }
 }
