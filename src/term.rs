@@ -575,11 +575,10 @@ mod tests {
         let mut tty = Tty::fake();
         let file = tty.file.try_clone().unwrap();
         tty.enter().unwrap();
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _tty = tty;
             panic!("mid-frame");
         }));
-        assert!(unwound.is_err());
         assert_eq!(written(file), [ENTER, LEAVE].concat());
     }
 

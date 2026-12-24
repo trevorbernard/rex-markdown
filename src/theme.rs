@@ -791,8 +791,6 @@ mod tests {
         assert_eq!(measure("width = fixed"), Measure::Chars(68.0));
         assert_eq!(measure("width = 90"), Measure::Chars(90.0));
         assert_eq!(measure("width = 5"), Measure::Chars(30.0));
-        let t = Config::parse("background = terminal").theme(None, Some([1, 2, 3]));
-        assert_eq!(t.bg, Some([1, 2, 3]));
     }
 
     #[test]

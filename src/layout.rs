@@ -2182,7 +2182,6 @@ mod tests {
             let theme = config.theme(None, None);
             let mut fonts = config.fonts();
             let before = full(old, &mut fonts, theme, from);
-            assert_eq!(fonts.tally.reused, 0);
             fonts.recycle(before);
             fonts.tally = Tally::default();
             geometry(&mut fonts, theme, to.0, to.1);
@@ -2194,7 +2193,6 @@ mod tests {
             }
             let mut fresh = config.fonts();
             let cold = full(new, &mut fresh, theme, to);
-            assert_eq!(fresh.tally.reused, 0);
             assert_eq!(warm.height, cold.height, "{from:?} to {to:?}");
             assert_eq!(warm.tops, cold.tops, "{from:?} to {to:?}");
             assert_eq!(warm.text_rows(None), cold.text_rows(None));

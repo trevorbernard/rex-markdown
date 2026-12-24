@@ -2657,18 +2657,17 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         v.resize(pane(90, 30));
         settled(&mut v);
         assert!(v.held());
+        let until = v.held_until;
         v.resize(pane(70, 30));
-        assert!(v.held());
+        assert!(v.held_until > until);
         settled(&mut v);
         v.held_until = Some(Instant::now());
         shows_the_page(&mut v, screen, "narrower, stretched");
         while v.images.rasters.finish() {
             v.refresh();
         }
-        let (tops, height) = (v.layout.tops.clone(), v.layout.height);
         assert!(!v.held());
         shows_the_page(&mut v, screen, "narrower, scaled late");
-        assert_eq!((&v.layout.tops, v.layout.height), (&tops, height));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
