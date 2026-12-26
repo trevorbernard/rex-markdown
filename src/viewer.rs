@@ -126,6 +126,12 @@ enum Source {
     Stdin,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Focus {
+    Here,
+    Away { reported: bool },
+}
+
 struct Viewer {
     tty: Tty,
     fonts: Fonts,
@@ -155,8 +161,7 @@ struct Viewer {
     /// Row the status line was last drawn on.
     status_row: Option<u16>,
     history: Vec<(PathBuf, f32)>,
-    focused: bool,
-    done_reported: bool,
+    focus: Focus,
     msg: Option<(String, Instant)>,
     followed: Option<Followed>,
     resume: Option<Resume>,
@@ -287,8 +292,10 @@ impl Viewer {
             held_until: None,
             status_row: None,
             history: Vec::new(),
-            focused: followed.is_none(),
-            done_reported: false,
+            focus: match followed {
+                None => Focus::Here,
+                Some(_) => Focus::Away { reported: false },
+            },
             msg: None,
             followed,
             resume: Resume::from_env(),
@@ -515,6 +522,14 @@ impl Viewer {
         rex::title(&mut self.out, &name);
         rex::status(&mut self.out, Status::Idle, &name);
         self.report_resume();
+    }
+
+    fn report_done(&mut self, what: &str) {
+        if let Focus::Away { reported } = &mut self.focus {
+            *reported = true;
+            let msg = format!("{what} {}", self.name());
+            rex::status(&mut self.out, Status::Done, &msg);
+        }
     }
 
     fn report_resume(&mut self) {
@@ -957,11 +972,7 @@ impl Viewer {
             }
         }
         self.flash("updated");
-        if !self.focused {
-            let msg = format!("Updated {}", self.name());
-            rex::status(&mut self.out, Status::Done, &msg);
-            self.done_reported = true;
-        }
+        self.report_done("Updated");
     }
 
     fn changed(&mut self, finished: &[OsString], now: Instant) -> bool {
@@ -1034,11 +1045,7 @@ impl Viewer {
             return false;
         }
         self.history.clear();
-        if !self.focused {
-            let msg = format!("Showing {}", self.name());
-            rex::status(&mut self.out, Status::Done, &msg);
-            self.done_reported = true;
-        }
+        self.report_done("Showing");
         true
     }
 
@@ -1341,9 +1348,8 @@ impl Viewer {
                 }
             }
             Event::FocusIn => {
-                self.focused = true;
-                if self.done_reported {
-                    self.done_reported = false;
+                let before = std::mem::replace(&mut self.focus, Focus::Here);
+                if before == (Focus::Away { reported: true }) {
                     let name = self.name();
                     rex::status(&mut self.out, Status::Idle, &name);
                 }
@@ -1351,7 +1357,9 @@ impl Viewer {
             // Leaving the pane counts as having seen the page: later changes
             // are marked against this version.
             Event::FocusOut => {
-                self.focused = false;
+                if self.focus == Focus::Here {
+                    self.focus = Focus::Away { reported: false };
+                }
                 self.outline.pointer_left();
                 self.baseline = diff::sources(&self.src, &self.doc);
             }
@@ -2727,6 +2735,32 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         std::fs::write(dir.join("never.md"), "Never.").unwrap();
         poll(&mut v);
         assert_eq!(v.src, "First.");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_is_reported_done_only_while_away_and_cleared_on_return() {
+        let (dir, mut v) = following("focus");
+        let edit = |v: &mut Viewer, text: &str| {
+            std::fs::write(dir.join("a.md"), text).unwrap();
+            v.out.clear();
+            v.reload();
+            String::from_utf8_lossy(&v.out).contains("state=done")
+        };
+        assert_eq!(v.focus, Focus::Here);
+        assert!(!edit(&mut v, "Seen."));
+        let _ = v.handle(Event::FocusOut);
+        assert_eq!(v.focus, Focus::Away { reported: false });
+        assert!(edit(&mut v, "Missed."));
+        let _ = v.handle(Event::FocusOut);
+        assert_eq!(v.focus, Focus::Away { reported: true });
+        for idle in [true, false] {
+            v.out.clear();
+            let _ = v.handle(Event::FocusIn);
+            assert_eq!(v.focus, Focus::Here);
+            let out = String::from_utf8_lossy(&v.out);
+            assert_eq!(out.contains("state=idle"), idle);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -49,6 +49,15 @@ impl Loaded {
         Arc::new(nearest(from, (w, h)))
     }
 
+    fn shown(&self, max_w: f32) -> Shown {
+        let ready = self.at(max_w);
+        Shown::Picture {
+            draft: ready.is_none(),
+            img: ready.unwrap_or_else(|| self.stretched(max_w)),
+            stamp: self.stamp,
+        }
+    }
+
     fn keep(&mut self, fitted: Option<Arc<RgbaImage>>) {
         self.fitted.extend(fitted);
         let extra = self.fitted.len().saturating_sub(WIDTHS_KEPT);
@@ -57,11 +66,81 @@ impl Loaded {
 }
 
 #[derive(Default)]
+enum State {
+    #[default]
+    Missing,
+    Broken {
+        stamp: Stamp,
+    },
+    Waiting {
+        stamp: Stamp,
+        size: (u32, u32),
+    },
+    Ready(Loaded),
+    Stale {
+        stamp: Stamp,
+        old: Loaded,
+    },
+    Kept {
+        broken: Stamp,
+        old: Loaded,
+    },
+}
+
+impl State {
+    fn stamp(&self) -> Option<Stamp> {
+        match self {
+            State::Missing => None,
+            State::Broken { stamp } | State::Waiting { stamp, .. } | State::Stale { stamp, .. } => {
+                Some(*stamp)
+            }
+            State::Ready(loaded) => Some(loaded.stamp),
+            State::Kept { broken, .. } => Some(*broken),
+        }
+    }
+
+    fn loaded(&mut self) -> Option<&mut Loaded> {
+        match self {
+            State::Ready(loaded)
+            | State::Stale { old: loaded, .. }
+            | State::Kept { old: loaded, .. } => Some(loaded),
+            State::Missing | State::Broken { .. } | State::Waiting { .. } => None,
+        }
+    }
+
+    fn seen(self, now: Option<Stamp>, path: &Path) -> Self {
+        let Some(stamp) = now else {
+            return State::Missing;
+        };
+        match self {
+            State::Ready(old) | State::Stale { old, .. } | State::Kept { old, .. } => {
+                if old.stamp == stamp {
+                    State::Ready(old)
+                } else {
+                    State::Stale { stamp, old }
+                }
+            }
+            State::Missing | State::Broken { .. } | State::Waiting { .. } => {
+                match image::image_dimensions(path) {
+                    Ok(size) => State::Waiting { stamp, size },
+                    Err(_) => State::Broken { stamp },
+                }
+            }
+        }
+    }
+
+    fn failed(self) -> Self {
+        match self {
+            State::Waiting { stamp, .. } => State::Broken { stamp },
+            State::Stale { stamp, old } => State::Kept { broken: stamp, old },
+            state => state,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Raster {
-    seen: Option<Stamp>,
-    size: Option<(u32, u32)>,
-    loaded: Option<Loaded>,
-    failed: Option<Stamp>,
+    state: State,
     busy: bool,
     used: bool,
 }
@@ -156,37 +235,22 @@ impl Rasters {
         let image = self.images.entry(path.to_path_buf()).or_default();
         image.used = true;
         let now = Stamp::of(path);
-        if now != image.seen {
-            image.seen = now;
-            image.size = image::image_dimensions(path).ok();
+        if now != image.state.stamp() {
+            image.state = std::mem::take(&mut image.state).seen(now, path);
         }
-        let Some(stamp) = now else {
-            image.loaded = None;
-            return None;
-        };
-        let failed = image.failed == Some(stamp);
-        let (shown, work) = match &image.loaded {
-            Some(loaded) => {
-                let ready = loaded.at(max_w);
-                let work = if loaded.stamp != stamp && !failed {
-                    Some((stamp, None))
-                } else if ready.is_none() {
-                    Some((loaded.stamp, Some(loaded.full.clone())))
-                } else {
-                    None
-                };
-                let shown = Shown::Picture {
-                    draft: ready.is_none(),
-                    img: ready.unwrap_or_else(|| loaded.stretched(max_w)),
-                    stamp: loaded.stamp,
-                };
-                (shown, work)
-            }
-            None if failed => return None,
-            None => {
-                let (w, h) = fit(image.size?, max_w);
+        let (shown, work) = match &image.state {
+            State::Missing | State::Broken { .. } => return None,
+            State::Waiting { stamp, size } => {
+                let (w, h) = fit(*size, max_w);
                 self.new_blank |= !image.busy;
-                (Shown::Blank { w, h }, Some((stamp, None)))
+                (Shown::Blank { w, h }, Some((*stamp, None)))
+            }
+            State::Stale { stamp, old } => (old.shown(max_w), Some((*stamp, None))),
+            State::Ready(loaded) | State::Kept { old: loaded, .. } => {
+                let shown = loaded.shown(max_w);
+                let rescale = matches!(shown, Shown::Picture { draft: true, .. })
+                    .then(|| (loaded.stamp, Some(loaded.full.clone())));
+                (shown, rescale)
             }
         };
         if let Some((stamp, full)) = work
@@ -212,7 +276,8 @@ impl Rasters {
     }
 
     pub fn stale(&self) -> bool {
-        (self.images.iter()).any(|(path, image)| image.used && Stamp::of(path) != image.seen)
+        (self.images.iter())
+            .any(|(path, image)| image.used && Stamp::of(path) != image.state.stamp())
     }
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
@@ -225,17 +290,18 @@ impl Rasters {
             return false;
         };
         image.busy = false;
-        match (done.picture, &mut image.loaded) {
+        let current = image.state.stamp() == Some(done.stamp);
+        match (done.picture, image.state.loaded()) {
             (Some(new), Some(loaded)) if loaded.stamp == done.stamp => loaded.keep(new.fitted),
-            (Some(new), loaded) if image.seen == Some(done.stamp) => {
-                *loaded = Some(Loaded {
+            (Some(new), _) if current => {
+                image.state = State::Ready(Loaded {
                     full: new.full,
                     stamp: done.stamp,
                     fitted: new.fitted.into_iter().collect(),
                 });
             }
-            (Some(_), _) => {}
-            (None, _) => image.failed = Some(done.stamp),
+            (None, _) if current => image.state = std::mem::take(&mut image.state).failed(),
+            _ => {}
         }
         image.used
     }
@@ -318,6 +384,54 @@ pub fn downscale(img: &RgbaImage, max_w: f32) -> Arc<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn describe(rasters: &Rasters, path: &Path) -> &'static str {
+        match rasters.images[path].state {
+            State::Missing => "missing",
+            State::Broken { .. } => "broken",
+            State::Waiting { .. } => "waiting",
+            State::Ready(_) => "ready",
+            State::Stale { .. } => "stale",
+            State::Kept { .. } => "kept",
+        }
+    }
+
+    #[test]
+    fn a_picture_follows_its_file_through_every_state() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-raster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        let save = |w: u32| RgbaImage::new(w, 20).save(&path).unwrap();
+        let mut rasters = Rasters::default();
+        let mut look = |max_w: f32| {
+            let width = match rasters.fit(&path, max_w) {
+                Some(Shown::Picture { img, draft, .. }) => Some((img.width(), draft)),
+                Some(Shown::Blank { w, .. }) => Some((w, true)),
+                None => None,
+            };
+            let before = describe(&rasters, &path);
+            rasters.finish();
+            (width, before, describe(&rasters, &path))
+        };
+
+        assert_eq!(look(100.0), (None, "missing", "missing"));
+        std::fs::write(&path, "not a picture").unwrap();
+        assert_eq!(look(100.0), (None, "broken", "broken"));
+        save(40);
+        assert_eq!(look(100.0), (Some((40, true)), "waiting", "ready"));
+        assert_eq!(look(30.0), (Some((30, true)), "ready", "ready"));
+        assert_eq!(look(30.0), (Some((30, false)), "ready", "ready"));
+        std::fs::write(&path, "no longer a picture").unwrap();
+        assert_eq!(look(30.0), (Some((30, false)), "stale", "kept"));
+        assert_eq!(look(20.0), (Some((20, true)), "kept", "kept"));
+        assert_eq!(look(20.0), (Some((20, false)), "kept", "kept"));
+        save(50);
+        assert_eq!(look(100.0), (Some((40, false)), "stale", "ready"));
+        assert_eq!(look(100.0), (Some((50, false)), "ready", "ready"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(look(100.0), (None, "missing", "missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn stretching_picks_whole_pixels_in_order() {
