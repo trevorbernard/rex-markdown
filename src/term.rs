@@ -217,7 +217,7 @@ impl Tty {
 
     pub fn read_events(&mut self, pending: &mut Vec<u8>) -> io::Result<Vec<Event>> {
         self.read_some(pending)?;
-        while pending.last() == Some(&0x1b) && self.wait(ESC_WAIT) {
+        while cut_short(pending) && self.wait(ESC_WAIT) {
             self.read_some(pending)?;
         }
         Ok(parse_events(pending))
@@ -425,6 +425,18 @@ fn utf8_len(b: u8) -> usize {
     }
 }
 
+fn cut_short(buf: &[u8]) -> bool {
+    matches!(buf, [.., 0x1b] | [.., 0x1b, b']' | b'P' | b'_'])
+}
+
+fn opens_string(kind: u8, first: u8) -> bool {
+    match kind {
+        b']' => first.is_ascii_digit(),
+        b'_' => first == b'G',
+        _ => first.is_ascii_graphic() && !first.is_ascii_alphabetic(),
+    }
+}
+
 /// Returns None when the sequence is incomplete.
 fn parse_escape(s: &[u8]) -> Option<(Option<Event>, usize)> {
     match s.get(1)? {
@@ -439,13 +451,16 @@ fn parse_escape(s: &[u8]) -> Option<(Option<Event>, usize)> {
             };
             return Some((Some(k), 3));
         }
-        b']' | b'P' | b'_' => {
-            // String sequences (stray replies): skip through ST or BEL.
-            let end = s.windows(2).position(|w| w == b"\x1b\\").map(|p| p + 2);
-            let bel = s.iter().position(|b| *b == 7).map(|p| p + 1);
-            let used = match (end, bel) {
-                (Some(end), Some(bel)) => end.min(bel),
-                (end, bel) => end.or(bel)?,
+        kind @ (b']' | b'P' | b'_') => {
+            if !s.get(2).is_some_and(|first| opens_string(*kind, *first)) {
+                return Some((Some(Event::Esc), 1));
+            }
+            let end = s.iter().skip(2).position(|b| *b < 0x20)? + 2;
+            let used = match (s[end], s.get(end + 1)) {
+                (0x07, _) => end + 1,
+                (0x1b, None) => return None,
+                (0x1b, Some(b'\\')) => end + 2,
+                _ => return Some((None, end)),
             };
             let s = &s[..used];
             return Some((graphics_error(s).or_else(|| color_reply(s)), used));
@@ -543,6 +558,52 @@ mod tests {
         assert_eq!(events.last(), Some(&Event::Move(10, 10)));
         terminal.write_all(b"\x1b").unwrap();
         assert_eq!(tty.read_events(&mut pending).unwrap(), [Event::Esc]);
+    }
+
+    #[test]
+    fn alt_with_a_string_introducer_does_not_swallow_later_input() {
+        for key in [']', 'P', '_'] {
+            let (mut terminal, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut tty = Tty {
+                file: File::from(std::os::fd::OwnedFd::from(ours)),
+                saved: None,
+                entered: false,
+            };
+            let mut pending = Vec::new();
+            write!(terminal, "\x1b{key}").unwrap();
+            let pressed = [Event::Esc, Event::Char(key)];
+            assert_eq!(tty.read_events(&mut pending).unwrap(), pressed);
+            terminal.write_all(b"5q").unwrap();
+            let after = [Event::Char('5'), Event::Char('q')];
+            assert_eq!(tty.read_events(&mut pending).unwrap(), after);
+
+            let mut b = format!("\x1b{key}q\x1b{key}\x1b[<35;4;5M").into_bytes();
+            let mut together = pressed.to_vec();
+            together.push(Event::Char('q'));
+            together.extend(pressed);
+            together.push(Event::Move(4, 5));
+            assert_eq!(parse_events(&mut b), together);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_reply_ends_at_the_next_control_or_escape() {
+        let mut b = b"\x1b]5\x03\x1b]11;rgb:\x1b[I".to_vec();
+        assert_eq!(parse_events(&mut b), [Event::Ctrl('c'), Event::FocusIn]);
+    }
+
+    #[test]
+    fn a_reply_that_arrives_in_pieces_is_read_whole() {
+        let reply = b"\x1b_Gi=99;ENOENT: gone\x1b\\";
+        for cut in 3..reply.len() {
+            let mut b = reply[..cut].to_vec();
+            if !cut_short(&b) {
+                assert_eq!(parse_events(&mut b), []);
+            }
+            b.extend_from_slice(&reply[cut..]);
+            let gone = Event::ImageGone(ImageId::new(99).unwrap());
+            assert_eq!(parse_events(&mut b), [gone]);
+        }
     }
 
     #[test]

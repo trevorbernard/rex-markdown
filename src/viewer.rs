@@ -63,6 +63,12 @@ impl std::str::FromStr for Share {
 struct Followed {
     control: Control,
     seen: Option<Stamp>,
+    wanted: Option<Wanted>,
+}
+
+struct Wanted {
+    path: PathBuf,
+    invalid: Option<Stamp>,
 }
 
 struct Changing {
@@ -189,6 +195,7 @@ pub fn run(opts: Opts) -> io::Result<()> {
     let followed = opts.follow.map(|target| Followed {
         seen: Stamp::of(&target),
         control: Control { target },
+        wanted: None,
     });
     let file = followed
         .as_ref()
@@ -226,7 +233,12 @@ pub fn run(opts: Opts) -> io::Result<()> {
         v.flash(problem);
     }
     v.announce();
-    let result = v.event_loop();
+    let result = loop {
+        let result = v.event_loop();
+        if result.is_err() || term::terminated() || v.release(own_block().as_deref()) {
+            break result;
+        }
+    };
     v.shutdown();
     result
 }
@@ -869,6 +881,9 @@ impl Viewer {
         let (source, src) = read_source(Some(path))?;
         self.source = source;
         self.changing = None;
+        if let Some(f) = &mut self.followed {
+            f.wanted = None;
+        }
         self.src = src;
         self.doc = doc::parse(&self.src);
         self.warm();
@@ -983,28 +998,84 @@ impl Viewer {
         if self.changing.is_some() { QUIET } else { POLL }
     }
 
-    fn poll_files(&mut self, finished: &[OsString], now: Instant) {
-        if let Some(f) = &mut self.followed {
-            let m = Stamp::of(&f.control.target);
-            if m != f.seen {
-                f.seen = m;
-                let target = f.control.read_target();
-                let current = match &self.source {
-                    Source::File { path, .. } => Some(path.clone()),
-                    Source::Stdin => None,
-                };
-                if let Some(t) = target.filter(|t| Some(t) != current.as_ref()) {
-                    if self.load(&t, Start::Top).is_ok() {
-                        self.history.clear();
-                        if !self.focused {
-                            let msg = format!("Showing {}", self.name());
-                            rex::status(&mut self.out, Status::Done, &msg);
-                            self.done_reported = true;
-                        }
-                    }
-                    return;
+    fn follow(&mut self) -> bool {
+        let Some(f) = &mut self.followed else {
+            return false;
+        };
+        let m = Stamp::of(&f.control.target);
+        let asked = m != f.seen;
+        if asked {
+            f.seen = m;
+            let current = match &self.source {
+                Source::File { path, .. } => Some(path),
+                Source::Stdin => None,
+            };
+            let target = f.control.read_target();
+            f.wanted = target.filter(|t| Some(t) != current).map(|path| Wanted {
+                path,
+                invalid: None,
+            });
+        }
+        let Some(wanted) = &f.wanted else {
+            return false;
+        };
+        let path = wanted.path.clone();
+        let stamp = Stamp::of(&path);
+        if stamp.is_some() && stamp == wanted.invalid {
+            return false;
+        }
+        if let Err(e) = self.load(&path, Start::Top) {
+            if let Some(wanted) = self.followed.as_mut().and_then(|f| f.wanted.as_mut()) {
+                wanted.invalid = stamp.filter(|_| e.kind() == io::ErrorKind::InvalidData);
+            }
+            if asked {
+                self.flash(cannot_open(&path, &e));
+            }
+            return false;
+        }
+        self.history.clear();
+        if !self.focused {
+            let msg = format!("Showing {}", self.name());
+            rex::status(&mut self.out, Status::Done, &msg);
+            self.done_reported = true;
+        }
+        true
+    }
+
+    fn release(&mut self, block: Option<&str>) -> bool {
+        let (Some(f), Some(block)) = (&self.followed, block) else {
+            return true;
+        };
+        let released = f.control.release(block, f.seen);
+        if !released {
+            self.follow();
+        }
+        released
+    }
+
+    fn back(&mut self) {
+        let mut problem = None;
+        for i in (0..self.history.len()).rev() {
+            let (path, scroll) = self.history[i].clone();
+            match self.load(&path, Start::Elsewhere) {
+                Ok(()) => {
+                    self.history.truncate(i);
+                    self.set_scroll(scroll);
+                    break;
+                }
+                Err(e) => {
+                    problem.get_or_insert_with(|| cannot_open(&path, &e));
                 }
             }
+        }
+        if let Some(problem) = problem {
+            self.flash(problem);
+        }
+    }
+
+    fn poll_files(&mut self, finished: &[OsString], now: Instant) {
+        if self.follow() {
+            return;
         }
         if self.changed(finished, now) {
             self.reload();
@@ -1248,13 +1319,7 @@ impl Viewer {
             Event::Char('+') | Event::Char('=') => self.rezoom(self.zoom.larger()),
             Event::Char('-') => self.rezoom(self.zoom.smaller()),
             Event::Char('0') => self.rezoom(Zoom::ONE),
-            Event::Char('h') | Event::Backspace => {
-                if let Some((p, scroll)) = self.history.pop()
-                    && self.load(&p, Start::Elsewhere).is_ok()
-                {
-                    self.set_scroll(scroll);
-                }
-            }
+            Event::Char('h') | Event::Backspace => self.back(),
             Event::Click(x, y) => {
                 let (px, py) = self.pane_px(x, y);
                 if let Some(e) = self.outline.row_at(px, py) {
@@ -1455,6 +1520,11 @@ fn first_change(old: &[TextRow], new: &[TextRow]) -> Option<f32> {
         return None;
     }
     new.get(same).or(new.last()).map(|row| row.top)
+}
+
+fn cannot_open(path: &Path, e: &io::Error) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    format!("can't open {}: {e}", name.to_string_lossy())
 }
 
 fn own_block() -> Option<String> {
@@ -2609,6 +2679,96 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         std::fs::remove_file(&path).unwrap();
         v.poll_files(&[], at(7000));
         assert_eq!(v.poll_every(), POLL);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn following(name: &str) -> (PathBuf, Viewer) {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let path = dir.join("a.md");
+        std::fs::write(&path, "First.").unwrap();
+        let mut v = viewer(read_source(Some(&path)).unwrap(), pane(100, 30));
+        v.followed = Some(Followed {
+            control: Control {
+                target: dir.join("pane.target"),
+            },
+            seen: None,
+            wanted: None,
+        });
+        (dir, v)
+    }
+
+    #[test]
+    fn a_followed_document_that_cannot_be_read_yet_is_shown_once_it_can() {
+        let (dir, mut v) = following("wanted");
+        let poll = |v: &mut Viewer| v.poll_files(&[], Instant::now());
+        let ask = |name: &str| {
+            let doc = dir.join(name).display().to_string();
+            std::fs::write(dir.join("pane.target"), doc).unwrap();
+        };
+        ask("late.md");
+        poll(&mut v);
+        assert_eq!(v.src, "First.");
+        assert!(v.msg.take().unwrap().0.starts_with("can't open late.md: "));
+        poll(&mut v);
+        assert!(v.msg.is_none());
+        std::fs::write(dir.join("late.md"), b"cut \xc3").unwrap();
+        poll(&mut v);
+        poll(&mut v);
+        assert_eq!(v.src, "First.");
+        std::fs::write(dir.join("late.md"), "Late, whole.").unwrap();
+        poll(&mut v);
+        assert_eq!(v.src, "Late, whole.");
+
+        ask("never.md");
+        poll(&mut v);
+        v.load(&dir.join("a.md"), Start::Top).unwrap();
+        std::fs::write(dir.join("never.md"), "Never.").unwrap();
+        poll(&mut v);
+        assert_eq!(v.src, "First.");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_document_asked_for_while_quitting_is_shown_instead() {
+        let (dir, mut v) = following("quitting");
+        let target = dir.join("pane.target");
+        let control = Control {
+            target: target.clone(),
+        };
+        control.register("block:mine");
+        std::fs::write(dir.join("b.md"), "Second.").unwrap();
+        std::fs::write(&target, dir.join("b.md").display().to_string()).unwrap();
+        assert!(!v.release(Some("block:mine")));
+        assert_eq!(v.src, "Second.");
+        assert!(target.exists());
+        assert!(v.release(Some("block:mine")));
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn going_back_past_a_document_that_is_gone_says_so_and_keeps_it() {
+        let (dir, mut v) = following("back");
+        for name in ["b.md", "c.md"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let visited = |name: &str| (dir.join(name), 0.0);
+        v.load(&dir.join("c.md"), Start::Top).unwrap();
+
+        v.history = vec![visited("b.md")];
+        std::fs::remove_file(dir.join("b.md")).unwrap();
+        let _ = v.handle(Event::Char('h'));
+        assert_eq!((v.src.as_str(), v.history.len()), ("c.md", 1));
+        assert!(v.msg.take().unwrap().0.starts_with("can't open b.md: "));
+        std::fs::write(dir.join("b.md"), "Back again.").unwrap();
+        let _ = v.handle(Event::Char('h'));
+        assert_eq!((v.src.as_str(), v.history.len()), ("Back again.", 0));
+
+        v.history = vec![visited("a.md"), visited("gone.md")];
+        let _ = v.handle(Event::Char('h'));
+        assert_eq!((v.src.as_str(), v.history.len()), ("First.", 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

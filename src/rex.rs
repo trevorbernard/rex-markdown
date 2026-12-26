@@ -12,6 +12,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 
+use crate::watch::Stamp;
+
 pub const APP: &str = "rex-markdown";
 const TOKEN: &str = "OSC7577_TOKEN";
 /// The rex CLI's documented exit status for a target that was not found.
@@ -188,7 +190,9 @@ impl Control {
     /// dies, so it never goes stale.
     fn lock(&self) -> io::Result<fs::File> {
         let dir = fs::File::open(self.target.parent().unwrap_or(Path::new(".")))?;
-        rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)?;
+        rustix::io::retry_on_intr(|| {
+            rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        })?;
         Ok(dir)
     }
 
@@ -221,6 +225,21 @@ impl Control {
     /// Removes the control files of the viewer in `block`, unless another
     /// viewer has taken them over.
     pub fn unregister(&self, block: &str) {
+        let _lock = self.lock();
+        self.remove(block);
+    }
+
+    pub fn release(&self, block: &str, seen: Option<Stamp>) -> bool {
+        let _lock = self.lock();
+        let now = Stamp::of(&self.target);
+        if self.viewer().as_deref() == Some(block) && now.is_some() && now != seen {
+            return false;
+        }
+        self.remove(block);
+        true
+    }
+
+    fn remove(&self, block: &str) {
         if self.viewer().as_deref() == Some(block) {
             let _ = fs::remove_file(self.viewer_file());
             let _ = fs::remove_file(&self.target);
@@ -363,6 +382,26 @@ mod tests {
         assert!(c.target.exists() && c.viewer_file().exists());
         c.register("block:mine");
         c.unregister("block:mine");
+        assert!(!c.target.exists() && !c.viewer_file().exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unregister_waits_for_an_open_in_progress() {
+        let dir = std::env::temp_dir().join(format!("{APP}-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("b.target");
+        let c = Control {
+            target: target.clone(),
+        };
+        c.write_target(Path::new("/a.md")).unwrap();
+        c.register("block:mine");
+        let opening = c.lock().unwrap();
+        let leaving = std::thread::spawn(move || Control { target }.unregister("block:mine"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(c.target.exists() && c.viewer_file().exists());
+        drop(opening);
+        leaving.join().unwrap();
         assert!(!c.target.exists() && !c.viewer_file().exists());
         fs::remove_dir_all(&dir).unwrap();
     }
