@@ -39,6 +39,7 @@ const SETTLE: Duration = Duration::from_millis(60);
 const GLIMPSE: usize = 60;
 const HOLD: Duration = Duration::from_millis(500);
 const FLASH: Duration = Duration::from_secs(3);
+const RESUME_WAIT: Duration = Duration::from_secs(1);
 
 pub struct Opts {
     pub file: Option<PathBuf>,
@@ -459,6 +460,7 @@ impl Viewer {
             .round();
         let drafted = self.visible().any(|i| self.drafted(i));
         self.held_until = drafted.then(|| Instant::now() + HOLD);
+        self.resume_soon();
         self.dirty = true;
     }
 
@@ -486,6 +488,7 @@ impl Viewer {
         }
         self.scroll = self.scroll.min(self.max_scroll());
         self.dirty = true;
+        self.resume_soon();
         let settles = Instant::now() + SETTLE;
         self.relayout_at = Some(settles);
         if self.held() {
@@ -513,8 +516,12 @@ impl Viewer {
             self.scrolled_down = s > self.scroll;
             self.scroll = s;
             self.dirty = true;
-            self.resume_at = Some(Instant::now() + Duration::from_secs(1));
+            self.resume_soon();
         }
+    }
+
+    fn resume_soon(&mut self) {
+        self.resume_at = Some(Instant::now() + RESUME_WAIT);
     }
 
     fn announce(&mut self) {
@@ -2781,6 +2788,33 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         assert!(target.exists());
         assert!(v.release(Some("block:mine")));
         assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn whatever_moves_the_place_in_the_page_reports_it_again() {
+        let (dir, mut v) = following("resume");
+        let path = dir.join("a.md");
+        std::fs::write(&path, paragraphs(60).join("\n\n")).unwrap();
+        v.load(&path, Start::Top).unwrap();
+        v.set_scroll(v.max_scroll() / 2.0);
+        let share = |v: &Viewer| v.scroll / v.max_scroll();
+        let moves = |v: &mut Viewer, step: &dyn Fn(&mut Viewer)| {
+            v.resume_at = None;
+            let before = share(v);
+            step(v);
+            assert_ne!(share(v), before);
+            assert!(v.resume_at.is_some());
+        };
+        moves(&mut v, &|v| {
+            std::fs::write(&path, paragraphs(120).join("\n\n")).unwrap();
+            v.reload();
+        });
+        moves(&mut v, &|v| v.resize(pane(100, 20)));
+        moves(&mut v, &|v| {
+            v.rezoom(v.zoom.larger());
+            v.settle();
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
