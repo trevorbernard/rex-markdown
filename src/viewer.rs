@@ -1124,14 +1124,16 @@ impl Viewer {
                 Some(_) => Start::Elsewhere,
                 None => Start::Top,
             };
-            if self.load(&path, start).is_ok() {
-                self.history.extend(back);
-                if let Some(y) = anchor
-                    .map(doc::percent_decoded)
-                    .and_then(|a| self.layout.anchors.get(&*a).copied())
-                {
-                    self.set_scroll(y - self.base());
-                }
+            if let Err(e) = self.load(&path, start) {
+                self.flash(cannot_open(&path, &e));
+                return;
+            }
+            self.history.extend(back);
+            if let Some(y) = anchor
+                .map(doc::percent_decoded)
+                .and_then(|a| self.layout.anchors.get(&*a).copied())
+            {
+                self.set_scroll(y - self.base());
             }
         } else {
             let p = path.display().to_string();
@@ -2779,6 +2781,21 @@ that runs long enough to wrap onto a second line in a narrow pane.\n\n\
         assert!(target.exists());
         assert!(v.release(Some("block:mine")));
         assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_a_document_that_cannot_be_read_says_so() {
+        let (dir, mut v) = following("link");
+        std::fs::write(dir.join("a.md"), "[bad](bad.md)").unwrap();
+        std::fs::write(dir.join("bad.md"), b"cut \xc3").unwrap();
+        v.load(&dir.join("a.md"), Start::Top).unwrap();
+        v.follow_link(0);
+        assert_eq!((v.src.as_str(), v.history.len()), ("[bad](bad.md)", 0));
+        assert!(v.msg.take().unwrap().0.starts_with("can't open bad.md: "));
+        std::fs::write(dir.join("bad.md"), "Mended.").unwrap();
+        v.follow_link(0);
+        assert_eq!((v.src.as_str(), v.history.len()), ("Mended.", 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

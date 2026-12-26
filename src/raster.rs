@@ -170,7 +170,7 @@ impl Job {
             None => Arc::new(image::open(&self.path).ok()?.into_rgba8()),
         };
         let size = fit(full.dimensions(), self.max_w);
-        let fitted = (size != full.dimensions()).then(|| scaled(&full, size));
+        let fitted = (size != full.dimensions()).then(|| scaled_or_stretched(&full, size, scaled));
         Some(Picture { full, fitted })
     }
 
@@ -377,6 +377,15 @@ fn scaled(img: &RgbaImage, (w, h): (u32, u32)) -> Arc<RgbaImage> {
     Arc::new(resize(img, w, h, FilterType::Triangle))
 }
 
+fn scaled_or_stretched(
+    img: &RgbaImage,
+    size: (u32, u32),
+    scale: impl Fn(&RgbaImage, (u32, u32)) -> Arc<RgbaImage>,
+) -> Arc<RgbaImage> {
+    catch_unwind(AssertUnwindSafe(|| scale(img, size)))
+        .unwrap_or_else(|_| Arc::new(nearest(img, size)))
+}
+
 pub fn downscale(img: &RgbaImage, max_w: f32) -> Arc<RgbaImage> {
     scaled(img, fit(img.dimensions(), max_w))
 }
@@ -430,6 +439,26 @@ mod tests {
         assert_eq!(look(100.0), (Some((50, false)), "ready", "ready"));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(look(100.0), (None, "missing", "missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_scaled_settles_for_a_stretched_one() {
+        let dir = std::env::temp_dir().join(format!("rex-markdown-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        let full = Arc::new(RgbaImage::new(40, 20));
+        full.save(&path).unwrap();
+        let mut loaded = Loaded {
+            full: full.clone(),
+            stamp: Stamp::of(&path).unwrap(),
+            fitted: Vec::new(),
+        };
+        let size = fit(full.dimensions(), 30.0);
+        let fitted = scaled_or_stretched(&full, size, |_, _| panic!("cannot scale"));
+        loaded.keep(Some(fitted));
+        let shown = loaded.shown(30.0);
+        assert!(matches!(shown, Shown::Picture { img, draft: false, .. } if img.width() == 30));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
